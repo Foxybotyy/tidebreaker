@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tidebreaker — Speedboat Racing Prototype</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="loading" class="overlay"><div class="loadbox"><div class="logo">TIDEBREAKER</div><div id="loadtext">Building the lagoon…</div><div class="loadbar"></div></div></div>
+
+  <div id="menu" class="overlay hidden">
+    <div class="panel">
+      <div class="logo">TIDEBREAKER</div>
+      <div class="sub">Powerboat racing</div>
+      <div class="row">
+        <div class="label">Mode</div>
+        <div class="seg" id="mode">
+          <button data-v="single" class="on">Single race</button><button data-v="cup">Championship</button><button data-v="speedrun">Speed Run</button>
+        </div>
+      </div>
+      <div class="maps" id="maps">
+        <button class="mapcard on" data-v="lagoon"><div class="mapart lagoon"></div><div class="mapname">Coral Lagoon</div><div class="mapdesc">Day · open water, swell, canyon shortcut</div><div class="mapbest" data-best="lagoon"></div></button>
+        <button class="mapcard" data-v="canyon"><div class="mapart canyon"></div><div class="mapname">Sunset Canyon</div><div class="mapdesc">Golden hour · horseshoe bend round a giant butte, slot-canyon shortcut</div><div class="mapbest" data-best="canyon"></div></button>
+      </div>
+      <div class="label boatlabel">Boat</div>
+      <div class="boats" id="boats"></div>
+      <div id="runinfo" class="cupinfo hidden">Solo time trial, one lap. Thread every arch gate: each one you miss adds 2 seconds.</div>
+      <div id="cupinfo" class="cupinfo hidden">Race every track. Points 10-8-6-5-4-3-2-1. Most points wins the cup.</div>
+      <div class="row">
+        <div class="label">AI difficulty</div>
+        <div class="seg" id="diff">
+          <button data-v="easy">Easy</button><button data-v="normal" class="on">Normal</button><button data-v="hard">Hard</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="label">Laps</div>
+        <div class="seg" id="laps">
+          <button data-v="1">1</button><button data-v="2">2</button><button data-v="3" class="on">3</button><button data-v="5">5</button>
+        </div>
+      </div>
+      <button id="start" class="big">RACE</button>
+      <div class="controls">
+        <div><b>W / ↑</b> throttle &nbsp; <b>S / ↓</b> reverse</div>
+        <div><b>A D / ← →</b> steer (outboard vectoring)</div>
+        <div><b>Q / E</b> trim bow down / up · in the air: pitch</div>
+        <div><b>Space</b> use item &nbsp; <b>R</b> respawn &nbsp; <b>C</b> camera &nbsp; <b>M</b> mute &nbsp; <b>Esc</b> pause</div>
+        <div class="tips">Hold a hard carve at speed to charge a <span class="c1">drift</span> → <span class="c2">boost</span> → <span class="c3">mega</span> boost.
+          Land jumps level for a boost. Trim up = faster but slidier; trim down = grippier turns.
+          Hit the throttle right as GO appears for a rocket start. Every track hides a shortcut…</div>
+        <div class="tips">Gamepad: RT/LT throttle, stick steer, LB/RB trim, A item, Y respawn.</div>
+      </div>
+      <div id="best" class="best"></div>
+    </div>
+  </div>
+
+  <div id="hud" class="hidden">
+    <div id="pos"><span id="posnum">1</span><span id="possuf">st</span><span id="postotal">/8</span></div>
+    <div id="lap">LAP <span id="lapnum">1</span>/<span id="laptotal">3</span></div>
+    <div id="timer">0:00.00</div>
+    <div id="gates"><span class="lbl">GATES</span> <span id="gatenum">0</span><span class="of"> / <span id="gatetotal">0</span></span><div id="penalty"></div></div>
+    <div id="laptimes"></div>
+    <div id="item"><div id="itemicon"></div><div id="itemname">ITEM</div></div>
+    <div id="standings"></div>
+    <canvas id="minimap" width="240" height="240"></canvas>
+    <div id="dash">
+      <div id="speed"><span id="spd">0</span><small>KN</small></div>
+      <div class="bars">
+        <div class="bar"><div class="lbl">THR</div><div class="track"><div id="thr" class="fill"></div></div></div>
+        <div class="bar"><div class="lbl">BOOST</div><div class="track"><div id="drift" class="fill"></div></div></div>
+      </div>
+      <div id="trim"><div class="lbl">TRIM</div><div class="ttrack"><div id="trimmark"></div></div></div>
+    </div>
+    <div id="msg"></div>
+    <div id="toasts"></div>
+    <div id="warn"></div>
+  </div>
+
+  <div id="pause" class="overlay hidden"><div class="panel small"><div class="logo s">PAUSED</div><button id="resume" class="big">RESUME</button><button id="quit" class="ghost">QUIT TO MENU</button></div></div>
+
+  <div id="results" class="overlay hidden">
+    <div class="panel">
+      <div class="logo s" id="restitle">RACE COMPLETE</div>
+      <div class="sub" id="ressub"></div>
+      <table id="restable"></table>
+      <button id="again" class="big">RACE AGAIN</button>
+      <button id="tomenu" class="ghost">MENU</button>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

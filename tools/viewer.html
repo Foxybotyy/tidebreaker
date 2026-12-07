@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>boat viewer</title>
+<style>body{margin:0;background:#222;color:#ddd;font:12px monospace}canvas{display:block}#info{position:fixed;left:8px;top:8px;white-space:pre}</style>
+<script type="importmap">{"imports":{"three":"/node_modules/three/build/three.module.js","three/addons/":"/node_modules/three/examples/jsm/"}}</script>
+</head><body><div id="info"></div>
+<script type="module">
+// Dev tool: shows a boat model normalised exactly like the game (bow -Z,
+// length cls.length, keel offset) from behind, the side and above, with a
+// 0.25 m grid, so exhaust outlets can be measured. ?m=boat-red.glb&len=6.6&flip=0&keel=-0.45&view=back|side|top
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+const q = new URLSearchParams(location.search);
+const len = +(q.get('len') || 6.6), flip = q.get('flip') === '1', keel = +(q.get('keel') ?? -0.45);
+const view = q.get('view') || 'back', zoom = +(q.get('zoom') || 1);
+const r = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+r.setSize(innerWidth, innerHeight); document.body.appendChild(r.domElement);
+r.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#333');
+scene.add(new THREE.HemisphereLight('#fff', '#666', 2.2));
+const dl = new THREE.DirectionalLight('#fff', 2); dl.position.set(3, 5, 6); scene.add(dl);
+const gltf = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).loadAsync('/public/models/' + q.get('m'));
+const holder = new THREE.Group(); const s0 = gltf.scene; holder.add(s0); holder.updateMatrixWorld(true);
+let box = new THREE.Box3().setFromObject(holder); const raw = box.getSize(new THREE.Vector3());
+s0.rotation.y = (raw.x > raw.z ? Math.PI / 2 : 0) + (flip ? Math.PI : 0); holder.updateMatrixWorld(true);
+box = new THREE.Box3().setFromObject(holder); const sz = box.getSize(new THREE.Vector3());
+s0.scale.setScalar(len / sz.z); holder.updateMatrixWorld(true);
+box = new THREE.Box3().setFromObject(holder); const c = box.getCenter(new THREE.Vector3());
+s0.position.set(-c.x, -box.min.y + keel, -c.z); holder.updateMatrixWorld(true);
+scene.add(holder);
+box = new THREE.Box3().setFromObject(holder);
+const W = 4.4 / zoom, H = W * innerHeight / innerWidth;
+const cam = new THREE.OrthographicCamera(-W, W, H, -H, 0.01, 100);
+const g = new THREE.Group(); scene.add(g);
+const lineM = (col) => new THREE.LineBasicMaterial({ color: col, depthTest: false, transparent: true, opacity: 0.55 });
+const addL = (a, b, col) => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), lineM(col)); l.renderOrder = 9; g.add(l); };
+for (let i = -16; i <= 16; i++) {
+  const v = i * 0.25, col = i % 4 === 0 ? (i === 0 ? '#ff0' : '#0ff') : '#466';
+  if (view === 'back') { addL(new THREE.Vector3(v, -3, 5), new THREE.Vector3(v, 3, 5), col); addL(new THREE.Vector3(-4, v, 5), new THREE.Vector3(4, v, 5), col); }
+  if (view === 'side') { addL(new THREE.Vector3(3, v, -5), new THREE.Vector3(3, v, 5), col); for (let k = -5; k <= 5; k++) {} }
+  if (view === 'top') { addL(new THREE.Vector3(v, 3, -5), new THREE.Vector3(v, 3, 5), col); }
+}
+if (view === 'side') for (let i = -20; i <= 20; i++) { const v = i * 0.25; addL(new THREE.Vector3(3, -3, v), new THREE.Vector3(3, 3, v), i % 4 === 0 ? (i === 0 ? '#ff0' : '#0ff') : '#466'); }
+if (view === 'top') for (let i = -20; i <= 20; i++) { const v = i * 0.25; addL(new THREE.Vector3(-4, 3, v), new THREE.Vector3(4, 3, v), i % 4 === 0 ? (i === 0 ? '#ff0' : '#0ff') : '#466'); }
+const cy = (box.min.y + box.max.y) / 2;
+if (view === 'back') { cam.position.set(0, cy, 20); cam.lookAt(0, cy, 0); cam.position.x = 0; }
+if (view === 'side') { cam.position.set(20, cy, 0); cam.lookAt(0, cy, 0); }
+if (view === 'top') { cam.position.set(0, 20, 0); cam.up.set(0, 0, -1); cam.lookAt(0, 0, 0); }
+r.render(scene, cam);
+document.getElementById('info').textContent = `${q.get('m')} view=${view} grid 0.25m (cyan=1m, yellow=0)\nbbox min ${box.min.toArray().map(v=>v.toFixed(2))} max ${box.max.toArray().map(v=>v.toFixed(2))}`;
+window.__done = true;
+</script></body></html>

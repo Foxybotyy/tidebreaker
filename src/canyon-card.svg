@@ -1,0 +1,51 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="-50 0 300 70" preserveAspectRatio="xMidYMid slice">
+  <!-- Sunset Canyon menu card: looking downstream between towering walls -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f73ad"/>
+      <stop offset="0.45" stop-color="#e9a87e"/>
+      <stop offset="0.6" stop-color="#ffd9a8"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4a2014"/>
+      <stop offset="1" stop-color="#8a3f24"/>
+    </linearGradient>
+    <linearGradient id="lit" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0" stop-color="#9c4a2c"/>
+      <stop offset="1" stop-color="#e3925a"/>
+    </linearGradient>
+    <linearGradient id="river" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7fb8a4"/>
+      <stop offset="0.25" stop-color="#3c7a68"/>
+      <stop offset="1" stop-color="#1f4a44"/>
+    </linearGradient>
+    <pattern id="strata" width="300" height="6" x="-50" patternUnits="userSpaceOnUse">
+      <rect width="300" height="1.8" fill="#000" opacity="0.18"/>
+      <rect y="3.6" width="300" height="0.7" fill="#ffe3b8" opacity="0.2"/>
+    </pattern>
+    <clipPath id="walls">
+      <path d="M-50 0 H70 L74 8 L71 17 L80 27 L86 38 L91 43 L60 70 H-50 Z"/>
+      <path d="M250 0 H130 L127 9 L131 18 L121 28 L115 37 L109 43 L140 70 H250 Z"/>
+    </clipPath>
+  </defs>
+  <rect x="-50" width="300" height="70" fill="url(#sky)"/>
+  <!-- far walls, hazy -->
+  <path d="M80 27 L92 31 L100 29 L108 31 L121 28 L109 43 H91 Z" fill="#d08a5c" opacity="0.75"/>
+  <!-- far waterfall at the bend -->
+  <rect x="96" y="35" width="8" height="8" fill="#fff6ea"/>
+  <ellipse cx="100" cy="43.5" rx="7" ry="1.4" fill="#ffffff" opacity="0.8"/>
+  <!-- river opening toward the viewer -->
+  <path d="M91 43 H109 L150 70 H50 Z" fill="url(#river)"/>
+  <path d="M97 45 H103 L118 70 H82 Z" fill="#9fd6c0" opacity="0.18"/>
+  <path d="M70 58 L76 57 M124 61 L131 62 M86 52 L90 51.6" stroke="#e8fff6" stroke-width="0.6" opacity="0.6"/>
+  <!-- the walls -->
+  <path d="M-50 0 H70 L74 8 L71 17 L80 27 L86 38 L91 43 L60 70 H-50 Z" fill="url(#shade)"/>
+  <path d="M250 0 H130 L127 9 L131 18 L121 28 L115 37 L109 43 L140 70 H250 Z" fill="url(#lit)"/>
+  <rect x="-50" width="300" height="70" fill="url(#strata)" clip-path="url(#walls)"/>
+  <!-- sunlit rim edges -->
+  <path d="M130 0 L127 9 L131 18 L121 28 L122.5 28 L132.5 18 L128.5 9 L131.5 0 Z" fill="#ffd8a0" opacity="0.8"/>
+  <path d="M70 0 L74 8 L71 17 L72 17 L75 8 L71 0 Z" fill="#c4683c" opacity="0.8"/>
+  <!-- shaded foot of the cliffs at the waterline -->
+  <path d="M-50 62 L69 62 L60 70 H-50 Z" fill="#000" opacity="0.22"/>
+  <path d="M250 62 L131 62 L140 70 H250 Z" fill="#000" opacity="0.15"/>
+</svg>

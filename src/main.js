@@ -1,0 +1,1100 @@
+﻿import * as THREE from 'three';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { World } from './core/world.js';
+import { Boat } from './core/boat.js';
+import { AIDriver } from './core/ai.js';
+import { clamp } from './core/noise.js';
+import { MAPS, MAP_ORDER } from './maps/index.js';
+import { createWater, makeHeightTexture } from './render/water.js';
+import { createTerrainMesh, createProps, preloadBoulders } from './render/scenery.js';
+import { preloadTerrainTextures, setTerrainAnisotropy, TERRAIN_TIME, TERRAIN_SUN } from './render/terrainMaterial.js';
+import { createNightSky } from './render/nightSky.js';
+import { preloadVegetation, createVegetation, hasVegetation } from './render/vegetation.js';
+import { createLagoonDecor } from './render/lagoonDecor.js';
+import { createResort, preloadResort } from './render/resort.js';
+import { createCliffs } from './render/cliffs.js';
+import { createCliffKit, preloadCliffKit } from './render/cliffKit.js';
+import { createGates } from './render/gates.js';
+import { createDesertDust, createHeatShimmerPass } from './render/desertFx.js';
+import { TrailMap } from './render/trailMap.js';
+import { createReflection } from './render/reflection.js';
+import { createCanyon } from './render/canyon.js';
+import { createBoatMesh, BOAT_COLORS, preloadBoatModels } from './render/boatMesh.js';
+import { BOAT_CLASSES, CLASS_ORDER } from './game/boatClasses.js';
+
+function classSpec(cls) {
+  const s = { ...cls.spec };
+  if (s.inertia) s.inertia = new THREE.Vector3(...s.inertia);
+  return s;
+}
+import { ExplosionFx } from './render/explosionFx.js';
+import { Particles, Wake, emitBoatFx, emitSplash, emitExplosion, FX_TINT, FX_SUN } from './render/effects.js';
+import { WaterSim } from './render/waterSim.js';
+import { Racer, Race, collideBoats } from './game/race.js';
+import { ItemSystem } from './game/items.js';
+import { Input } from './game/input.js';
+import { GameAudio } from './game/audio.js';
+import { HUD, fmtTime } from './game/hud.js';
+
+const $ = (id) => document.getElementById(id);
+const DT = 1 / 120;
+const AI_NAMES = ['Marlin', 'Barracuda', 'Stingray', 'Mako', 'Wahoo', 'Tarpon', 'Kingfish'];
+const DIFFICULTY = {
+  easy: { skill: [0.8, 0.88], shortcut: 0.0, rocket: 0.1 },
+  normal: { skill: [0.88, 0.97], shortcut: 0.25, rocket: 0.3 },
+  hard: { skill: [0.96, 1.04], shortcut: 0.45, rocket: 0.6 },
+};
+const CUP_POINTS = [10, 8, 6, 5, 4, 3, 2, 1];
+const ordinal = (n) => `${n}${['st', 'nd', 'rd'][n - 1] || 'th'}`;
+
+// ---------------------------------------------------------------------------
+// renderer / scene (persistent across maps)
+// ---------------------------------------------------------------------------
+const canvas = $('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.62;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.3, 8000);
+
+// post: bloom (strong on night maps, a soft glow on sun glints by day) and a
+// filmic grade (warmth, contrast, vignette). Multisampled so edges stay clean.
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, { type: THREE.HalfFloatType, samples: 4 }));
+composer.addPass(new RenderPass(scene, camera));
+
+// ---------------------------------------------------------------------------
+// Canyon lighting (all canyon-only; the lagoon never touches these)
+// Every feature has its own switch. Cost notes: GTAO = one extra depth/normal
+// scene draw + AO + denoise at AO_SCALE resolution (the main cost, ~1-2 ms);
+// shadow map size/extent = fill rate + memory; bounce fill = negligible.
+// ---------------------------------------------------------------------------
+const CANYON_LIGHT = {
+  ao: true, // screen-space ambient occlusion (GTAO) on/off
+  aoScale: 0.5, // AO buffer resolution relative to the screen (0.5 = half)
+  aoRadius: 4.0, // metres: occlusion search radius (large rock forms)
+  aoThickness: 3.0, // metres: depth difference counted as an occluder
+  aoDistanceExponent: 1.4, // >1 weights near occluders more (distance falloff)
+  aoFallOff: 0.9, // 0..1 how fast far samples fade
+  aoSamples: 12,
+  aoIntensity: 0.85, // blend strength 0..1
+  aoDenoise: { radius: 6, samples: 12, lumaPhi: 10, depthPhi: 2, normalPhi: 3 },
+  shadowExtent: 150, // half-size (m) of the shadow box around the player
+  shadowMap: 4096, // clamped to the GPU limit; 8192 for max crispness
+  shadowBias: -0.0004,
+  shadowNormalBias: 0.07, // scaled with texel size, kills acne on grazing walls
+  shadowSnap: true, // snap shadow camera to texel grid (no shimmer)
+  bounce: true, // warm fill light from the side opposite the sun
+  bounceColor: '#ff9a5c',
+  bounceIntensity: 0.65,
+  bounceElevation: -0.15, // y of the fill direction (slightly from below)
+  hemiSky: '#5c82bd', // cool skylight in shade
+  hemiGround: '#d2753e', // warm bounce off sunlit sandstone
+  hemiIntensity: 0.62,
+};
+const gtao = new GTAOPass(scene, camera, Math.round(window.innerWidth * CANYON_LIGHT.aoScale), Math.round(window.innerHeight * CANYON_LIGHT.aoScale));
+gtao.enabled = false;
+{
+  // AO buffers at reduced resolution regardless of what the composer asks for
+  const baseSetSize = gtao.setSize.bind(gtao);
+  gtao.setSize = (w, h) => baseSetSize(Math.max(2, Math.round(w * CANYON_LIGHT.aoScale)), Math.max(2, Math.round(h * CANYON_LIGHT.aoScale)));
+  // keep the water surface (transparent shader, no meaningful normals) and
+  // anything that is not solid rock out of the AO depth/normal pre-pass
+  const baseHide = gtao.overrideVisibility.bind(gtao);
+  const baseShow = gtao.restoreVisibility.bind(gtao);
+  let hidden = null;
+  gtao.overrideVisibility = () => {
+    baseHide();
+    hidden = [];
+    const w = level?.water?.mesh;
+    if (w && w.visible) { w.visible = false; hidden.push(w); }
+  };
+  gtao.restoreVisibility = () => {
+    baseShow();
+    if (hidden) for (const o of hidden) o.visible = true;
+    hidden = null;
+  };
+}
+composer.addPass(gtao);
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), 0.9, 0.5, 0.8);
+composer.addPass(bloom);
+// heat haze over the far desert (canyon only; enabled per level)
+const shimmer = createHeatShimmerPass();
+shimmer.enabled = false;
+composer.addPass(shimmer);
+composer.addPass(new OutputPass());
+const gradePass = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, uWarm: { value: 0 }, uContrast: { value: 1 }, uSat: { value: 1 }, uVignette: { value: 0 } },
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uWarm, uContrast, uSat, uVignette; varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c = mix(vec3(l), c, uSat);
+      c = (c - 0.5) * uContrast + 0.5;
+      // warm highlights, slightly cooler shadows (golden-hour film look)
+      c += vec3(0.06, 0.02, -0.04) * uWarm * smoothstep(0.2, 0.9, l) + vec3(-0.01, 0.0, 0.02) * uWarm * (1.0 - l);
+      vec2 d = vUv - 0.5;
+      c *= 1.0 - uVignette * smoothstep(0.25, 0.85, dot(d, d) * 2.2);
+      gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+    }`,
+});
+composer.addPass(gradePass);
+let useBloom = false;
+
+window.addEventListener('resize', () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  bloom.resolution.set(window.innerWidth / 2, window.innerHeight / 2);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+});
+const reflection = createReflection(renderer, 0.5);
+window.addEventListener('resize', () => { reflection.resize(); level?.dust?.setViewport?.(renderer.domElement.height, camera.fov); });
+function render() {
+  // dev hook: window.__cam = {x,y,z,lx,ly,lz} pins the camera (screenshots)
+  const k = window.__cam;
+  if (k) { camera.position.set(k.x, k.y, k.z); camera.lookAt(k.lx, k.ly, k.lz); }
+  if (level?.reflect) {
+    // the mirror image uses the cheap tree cut-outs (it's rippled anyway)
+    level.vegetation?.setReflectPass(true);
+    level.cliffKit?.setReflectPass(true);
+    reflection.render(scene, camera, 0, [level.water.mesh, fx.points]);
+    level.vegetation?.setReflectPass(false);
+    level.cliffKit?.setReflectPass(false);
+  }
+  if (useBloom) composer.render(); else renderer.render(scene, camera);
+}
+
+const hemi = new THREE.HemisphereLight('#cfeeff', '#d8c69a', 0.9);
+scene.add(hemi);
+// warm bounce fill (canyon): no shadows, opposite the sun
+const bounce = new THREE.DirectionalLight('#ff9a5c', 0);
+bounce.visible = false;
+scene.add(bounce);
+const sun = new THREE.DirectionalLight('#fff1dc', 3.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+const sc = sun.shadow.camera;
+sc.left = -70; sc.right = 70; sc.top = 70; sc.bottom = -70; sc.near = 1; sc.far = 500;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+// player headlight for night races
+const headlight = new THREE.SpotLight('#dfe9ff', 60, 110, 0.42, 0.6, 1.3);
+headlight.position.set(0, 1.2, -2.6);
+headlight.target.position.set(0, -1.5, -30);
+
+const fx = new Particles(16000);
+const waterSim = new WaterSim(renderer);
+// droplets falling back into the water leave little rings in the wave sim
+fx.onLand = (x, z, s) => { if (typeof waterSim.addRipple === 'function') waterSim.addRipple(x, z, Math.min(2.5, s * 10), 0.35 + s); };
+fx.waterHeight = (x, z) => (world ? world.waves.heightAt(x, z) + world.waves.wakeAt(x, z) : 0);
+let trailMap = null; // world-wide long boat trails (foam lace + glassy slick)
+scene.add(fx.points);
+const explosions = new ExplosionFx(scene, fx, { waterSim });
+explosions.prewarm(renderer, camera);
+const input = new Input();
+const audio = new GameAudio();
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envCache = new Map();
+
+// ---------------------------------------------------------------------------
+// levels
+// ---------------------------------------------------------------------------
+let level = null;
+let world = null;
+let hud = null;
+let items = null;
+let sunDir = new THREE.Vector3();
+let shadowTexel = 0.07, snapSun = false;
+const _sunFocus = new THREE.Vector3(), _sunX = new THREE.Vector3(), _sunY = new THREE.Vector3(), _sunZ = new THREE.Vector3();
+const events = (type, r, data) => onEvent(type, r, data);
+
+// lighting defaults (the sunny lagoon); maps override any of these
+const DAY = {
+  exposure: 0.62, fogDensity: 0.0011, envIntensity: 0.7,
+  hemiSky: '#cfeeff', hemiGround: '#d8c69a', hemiIntensity: 0.9,
+  sunColor: '#fff1dc', sunIntensity: 3.2,
+  skyTop: '#3f86d0', skyHorizon: '#cbe7f6',
+  waterSunColor: '#fff0d0', waterSun: 4.5,
+  sky: { turbidity: 3.5, rayleigh: 1.1, mie: 0.004, mieG: 0.82 },
+};
+
+function makeDaySky(dir, s) {
+  const sky = new Sky();
+  sky.scale.setScalar(10000);
+  const u = sky.material.uniforms;
+  u.turbidity.value = s.turbidity;
+  u.rayleigh.value = s.rayleigh;
+  u.mieCoefficient.value = s.mie;
+  u.mieDirectionalG.value = s.mieG;
+  u.sunPosition.value.copy(dir);
+  return sky;
+}
+
+// Photographed skies (Poly Haven HDRIs). The map's sun is moved to wherever
+// the sun is in the photo so shadows, glare and sky all agree.
+const hdris = new Map();
+async function preloadHdris() {
+  const ids = [...new Set(Object.values(MAPS).map((m) => m.lighting?.hdri).filter(Boolean))];
+  const loader = new RGBELoader().setDataType(THREE.FloatType);
+  await Promise.all(ids.map(async (id) => {
+    const tex = await loader.loadAsync(`./ph/hdri/${id}.hdr`).catch(() => null);
+    if (!tex) return;
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    const { width: W, height: H, data } = tex.image;
+    let best = -1, bi = 0;
+    for (let i = 0; i < W * H; i++) {
+      const l = data[i * 4] * 0.2126 + data[i * 4 + 1] * 0.7152 + data[i * 4 + 2] * 0.0722;
+      if (l > best) { best = l; bi = i; }
+    }
+    // equirect uv as three samples it (flipY: first data row is the top)
+    const u = ((bi % W) + 0.5) / W, v = 1 - (Math.floor(bi / W) + 0.5) / H;
+    const a = (u - 0.5) * Math.PI * 2, e = (v - 0.5) * Math.PI;
+    const sunDir = new THREE.Vector3(Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e));
+    // average sky colour in a band: v in [v0, v1]
+    const band = (v0, v1) => {
+      const c = [0, 0, 0]; let n = 0;
+      for (let y = Math.floor((1 - v1) * H); y < Math.floor((1 - v0) * H); y++) for (let x = 0; x < W; x += 4) {
+        const i = (y * W + x) * 4;
+        const l = data[i] + data[i + 1] + data[i + 2];
+        if (l > 30) continue; // skip the sun
+        c[0] += data[i]; c[1] += data[i + 1]; c[2] += data[i + 2]; n++;
+      }
+      return new THREE.Color().setRGB(c[0] / n, c[1] / n, c[2] / n);
+    };
+    hdris.set(id, { tex, sunDir, horizon: band(0.5, 0.53), zenith: band(0.85, 1.0) });
+  }));
+}
+
+function disposeGroup(g) {
+  g.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+    for (const m of mats) {
+      for (const k of ['map', 'uLightMap']) if (m[k]?.dispose) m[k].dispose();
+      m.dispose();
+    }
+  });
+}
+
+function buildLevel(id) {
+  if (level) {
+    scene.remove(level.group);
+    disposeGroup(level.group);
+    level.heightTex.dispose();
+  }
+  trailMap?.dispose();
+  trailMap = null;
+  for (const r of racers) { scene.remove(r.mesh, r.wake.mesh); }
+  racers = [];
+  fx.clear?.();
+  explosions.clear();
+
+  world = new World(MAPS[id]);
+  const map = world.map;
+  const night = !!map.night;
+  const L = { ...DAY, ...(map.lighting || {}) };
+  sunDir = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(90 - map.sun.elevation), THREE.MathUtils.degToRad(map.sun.azimuth));
+  const hdri = !night && L.hdri ? hdris.get(L.hdri) : null;
+  if (hdri) {
+    sunDir.copy(hdri.sunDir);
+    // a sun right on the horizon would leave a deep gorge entirely in shade:
+    // lift the light a little (the sun disc in the photo stays where it is)
+    const minEl = THREE.MathUtils.degToRad(L.sunMinElevation ?? 0);
+    if (Math.asin(sunDir.y) < minEl) {
+      const hz = Math.hypot(sunDir.x, sunDir.z);
+      sunDir.set(sunDir.x / hz * Math.cos(minEl), Math.sin(minEl), sunDir.z / hz * Math.cos(minEl));
+    }
+  }
+  const group = new THREE.Group();
+
+  // sky, environment, lights, fog
+  if (hdri) {
+    scene.background = hdri.tex;
+    scene.backgroundIntensity = L.hdriIntensity ?? 1;
+  } else {
+    scene.background = null;
+    group.add(night ? createNightSky(L, sunDir) : makeDaySky(sunDir, L.sky));
+  }
+  if (!envCache.has(id) && hdri) envCache.set(id, pmrem.fromEquirectangular(hdri.tex).texture);
+  if (!envCache.has(id)) {
+    const envScene = new THREE.Scene();
+    envScene.add(night ? createNightSky(L, sunDir) : makeDaySky(sunDir, L.sky));
+    if (night) {
+      // neon glow all around the horizon so paint and glass pick up colour
+      const cols = ['#ff2bd6', '#22e8ff', '#ffe03a', '#a46bff'];
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(900, 160), new THREE.MeshBasicMaterial({ color: new THREE.Color(cols[i % 4]).multiplyScalar(0.6), side: THREE.DoubleSide }));
+        m.position.set(Math.cos(a) * 1500, 60, Math.sin(a) * 1500);
+        m.lookAt(0, 60, 0);
+        envScene.add(m);
+      }
+    }
+    envCache.set(id, pmrem.fromScene(envScene, 0, 1, 20000).texture);
+  }
+  scene.environment = envCache.get(id);
+  scene.environmentIntensity = L.envIntensity;
+  scene.fog = new THREE.FogExp2(map.colors.fog, L.fogDensity);
+  // haze takes the photo's horizon colour so distant islands melt into the sky
+  const skyK = L.hdriIntensity ?? 1;
+  if (hdri && !L.keepFogColor) scene.fog.color.copy(hdri.horizon).multiplyScalar(skyK * (L.hazeTint ?? 1));
+  renderer.toneMappingExposure = L.exposure;
+  hemi.color.set(L.hemiSky);
+  hemi.groundColor.set(L.hemiGround);
+  hemi.intensity = L.hemiIntensity;
+  sun.color.set(L.sunColor);
+  sun.intensity = L.sunIntensity;
+  // shadow box around the camera focus: deep gorges need a bigger one so the
+  // cliff shade doesn't end in a visible line
+  const canyonLit = map.style === 'canyon' && !night;
+  const CL = CANYON_LIGHT;
+  const se = canyonLit ? CL.shadowExtent : (L.shadowExtent ?? 70);
+  sc.left = -se; sc.right = se; sc.top = se; sc.bottom = -se; sc.updateProjectionMatrix();
+  let ms = canyonLit ? Math.min(CL.shadowMap, renderer.capabilities.maxTextureSize) : (se > 100 ? 4096 : 2048);
+  shadowTexel = (se * 2) / ms;
+  snapSun = canyonLit && CL.shadowSnap;
+  sun.shadow.bias = canyonLit ? CL.shadowBias : -0.0004;
+  sun.shadow.normalBias = canyonLit ? CL.shadowNormalBias * Math.max(1, shadowTexel / 0.07) : 0.04;
+  if (canyonLit) {
+    hemi.color.set(CL.hemiSky); hemi.groundColor.set(CL.hemiGround); hemi.intensity = CL.hemiIntensity;
+    bounce.visible = CL.bounce;
+    bounce.color.set(CL.bounceColor);
+    bounce.intensity = CL.bounceIntensity;
+    bounce.position.set(-sunDir.x, 0, -sunDir.z).normalize().setY(CL.bounceElevation).normalize();
+  } else bounce.visible = false;
+  gtao.enabled = canyonLit && CL.ao;
+  if (gtao.enabled) {
+    gtao.updateGtaoMaterial({ radius: CL.aoRadius, thickness: CL.aoThickness, distanceExponent: CL.aoDistanceExponent, distanceFallOff: CL.aoFallOff, samples: CL.aoSamples, scale: 1 });
+    gtao.updatePdMaterial(CL.aoDenoise);
+    gtao.blendIntensity = CL.aoIntensity;
+  }
+  if (sun.shadow.mapSize.x !== ms) { sun.shadow.mapSize.set(ms, ms); sun.shadow.map?.dispose(); sun.shadow.map = null; }
+  // every map goes through the post chain; day maps get a gentle glow
+  useBloom = true;
+  const B = L.bloom || { strength: 0.22, radius: 0.55, threshold: 1.1 };
+  bloom.strength = B.strength; bloom.radius = B.radius; bloom.threshold = B.threshold;
+  const G = L.grade || {};
+  gradePass.uniforms.uWarm.value = G.warm ?? 0;
+  gradePass.uniforms.uContrast.value = G.contrast ?? 1.04;
+  gradePass.uniforms.uSat.value = G.sat ?? 1.05;
+  gradePass.uniforms.uVignette.value = G.vignette ?? 0.25;
+  headlight.visible = night;
+  if (night) FX_TINT.value.setRGB(0.16, 0.18, 0.26); else FX_TINT.value.setRGB(1, 1, 1);
+  FX_SUN.value.copy(sunDir);
+  TERRAIN_SUN.value.copy(sunDir);
+
+  // world visuals
+  const heightTex = makeHeightTexture(world.terrain);
+  group.add(createTerrainMesh(world.terrain));
+  const canyon = map.style === 'canyon' ? createCanyon(world) : null;
+  const dust = map.style === 'canyon' ? createDesertDust(world) : null;
+  if (dust) { group.add(dust.group); dust.setViewport?.(renderer.domElement.height, camera.fov); }
+  shimmer.enabled = map.style === 'canyon';
+  if (canyon) group.add(canyon.group);
+  const cliffs = createCliffs(world);
+  if (cliffs) group.add(cliffs.group);
+  const cliffKit = map.style === 'canyon' ? createCliffKit(world) : null; // photogrammetry wall scans over the procedural curtain
+  if (cliffKit) group.add(cliffKit.group);
+  window.__cliffKit = cliffKit ? { group: cliffKit.group, pieces: cliffKit.pieces, plan: cliffKit.plan, stats: cliffKit.stats } : undefined;
+  // planar reflections need one flat water plane (not stepped rivers / night)
+  const flatWater = !world.terrain.level && !night;
+  trailMap = new TrailMap(renderer, world);
+  trailMap.setHeight(heightTex, new THREE.Vector4(world.terrain.ext, world.terrain.cell, world.terrain.res, world.terrain.level ? -100 : 0));
+  const water = createWater(
+    world, heightTex, sunDir, hdri ? hdri.zenith.clone().multiplyScalar(skyK) : new THREE.Color(L.skyTop), hdri ? hdri.horizon.clone().multiplyScalar(skyK) : new THREE.Color(L.skyHorizon),
+    {
+      sunColor: L.waterSunColor, sunStrength: L.waterSun, fogDensity: L.fogDensity,
+      sim: waterSim.uniforms, env: envCache.get(id), envStrength: L.waterEnv ?? 0.4,
+      reflection: flatWater ? reflection : null, reflStrength: L.waterRefl ?? 0.5,
+      trail: trailMap.uniforms,
+    }
+  );
+  group.add(water.mesh);
+  waterSim.setWorld(world, heightTex, water.uniforms.uMap.value);
+  world.waves.wake = waterSim; // boats feel each other's wakes
+  const props = createProps(world);
+  group.add(props.group);
+  // the canyon is bare desert: plants only on the lagoon
+  const resort = !night && !map.style ? createResort(world) : null; // before the plants: it clears ground for itself
+  if (resort) group.add(resort.group);
+  const vegetation = !night && !map.style ? createVegetation(world) : null;
+  if (vegetation) group.add(vegetation.group);
+  // reefs, rocks, moored boats, beach detail and the hazy horizon (lagoon only)
+  const decor = !night && !map.style ? createLagoonDecor(world, { fogColor: scene.fog.color, sunDir }) : null;
+  if (decor) group.add(decor.group);
+  const gates = createGates(world);
+  group.add(gates.group);
+  scene.add(group);
+
+  hud = new HUD(world);
+  items = new ItemSystem(world, group, fx, events);
+  level = { id, map, night, resort, group, water, props, canyon, cliffKit, dust, heightTex, vegetation, decor, gates, reflect: flatWater };
+  showBest();
+}
+
+async function loadLevel(id, text) {
+  if (level && level.id === id) return;
+  $('loadtext').textContent = text || `Building ${MAPS[id].name}…`;
+  $('loading').classList.remove('hidden');
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+  buildLevel(id);
+  $('loading').classList.add('hidden');
+}
+
+// ---------------------------------------------------------------------------
+// race setup
+// ---------------------------------------------------------------------------
+let racers = [];
+let race = null;
+let player = null;
+let state = 'loading';
+let settings = { difficulty: 'normal', laps: 3, mode: 'single', map: 'lagoon', boat: localStorage.getItem('tb_boat') || 'inferno' };
+if (!BOAT_CLASSES[settings.boat]) settings.boat = 'inferno';
+let cup = null; // { round, points: {name: pts}, results: [] }
+let countdown = 0;
+let throttlePressAt = -1;
+let finishTimer = 0;
+let raceClock = 0;
+let camMode = 0;
+// Speed Run: solo, one lap, arch gates; a missed gate costs RUN_PENALTY seconds
+const RUN_PENALTY = 2;
+let run = { passed: 0, missed: 0, penalty: 0 };
+const isRun = () => settings.mode === 'speedrun';
+
+function buildRacers() {
+  for (const r of racers) { scene.remove(r.mesh); scene.remove(r.wake.mesh); }
+  racers = [];
+  const diff = DIFFICULTY[settings.difficulty];
+  const solo = isRun();
+  const playerSlot = 5; // start mid-pack: you have to fight for it
+  let aiI = 0;
+  for (let slot = 0; slot < 8; slot++) {
+    const isPlayer = slot === playerSlot;
+    if (solo && !isPlayer) continue;
+    const colorIdx = isPlayer ? 0 : 1 + aiI;
+    const [color, accent] = BOAT_COLORS[colorIdx];
+    // the field is a mix of classes; the player drives the one they picked
+    const cls = BOAT_CLASSES[isPlayer ? settings.boat : CLASS_ORDER[(aiI + 1) % CLASS_ORDER.length]];
+    const boat = new Boat({ spec: classSpec(cls) });
+    boat.classId = cls.id;
+    const mesh = createBoatMesh(color, accent, isPlayer ? 1 : colorIdx + 1, cls.id);
+    mesh.userData.night.visible = level.night;
+    const wake = new Wake();
+    scene.add(mesh, wake.mesh);
+    let ai = null;
+    const name = isPlayer ? 'YOU' : AI_NAMES[aiI];
+    if (!isPlayer) {
+      const t = (7 - aiI) / 7;
+      const skill = diff.skill[0] + (diff.skill[1] - diff.skill[0]) * (1 - Math.abs(t - (aiI % 2 ? 0.2 : 0.8)));
+      ai = new AIDriver(boat, world, { skill, lane: (aiI % 3) - 1, useShortcut: Math.random() < diff.shortcut });
+      ai.rocketChance = diff.rocket;
+      ai.latAccel = cls.aiLatAccel;
+      aiI++;
+    }
+    const r = new Racer({ boat, mesh, name, color, isPlayer, ai, wake });
+    racers.push(r);
+    if (isPlayer) {
+      player = r;
+      mesh.add(headlight, headlight.target);
+    }
+  }
+  race = new Race(world, racers, events, solo ? 1 : settings.laps);
+  // in a cup, the grid is set by the standings so far: leader starts at the back
+  let order = racers.slice();
+  if (cup && cup.round > 0) {
+    order.sort((a, b) => (cup.points[a.name] || 0) - (cup.points[b.name] || 0));
+  }
+  const slots = race.gridSlots();
+  order.forEach((r, i) => {
+    const s = slots[i];
+    const h = world.waves.heightAt(s.x, s.z, world.time);
+    r.boat.place(s.x, h + 0.3, s.z, s.heading);
+    r.boat.locked = true;
+    r.idx = -1;
+    race.updateProgress(r);
+  });
+  items.reset();
+  // speed run: no item boxes, gates up; otherwise the reverse
+  for (const b of items.boxes) { b.mesh.visible = !solo; b.active = !solo; }
+  run = { passed: 0, missed: 0, penalty: 0 };
+  if (level?.gates) { level.gates.reset(); level.gates.group.visible = solo; }
+  hud?.el.classList.toggle('speedrun', solo);
+}
+
+// ---------------------------------------------------------------------------
+// events -> HUD / audio / fx
+// ---------------------------------------------------------------------------
+let shake = 0;
+function distAtten(x, z) {
+  const d = Math.hypot(x - camera.position.x, z - camera.position.z);
+  return clamp(1 - d / 220, 0, 1);
+}
+function onEvent(type, r, data) {
+  const me = r === player;
+  switch (type) {
+    case 'pickup': if (me) audio.sfx('pickup'); break;
+    case 'useItem':
+      if (data.item === 'torpedo') audio.sfx('fire', distAtten(r.boat.pos.x, r.boat.pos.z));
+      if (me && data.item === 'nitro') { audio.sfx('boost'); hud.toast('NITRO!', '#ffb347'); }
+      if (me && data.item === 'shield') { audio.sfx('shield'); hud.toast('SHIELD UP', '#66ccff'); }
+      break;
+    case 'lockon': if (me) { hud.toast(`âš  ${data.by.name.toUpperCase()} LOCKED ON`, '#ff5a3c'); audio.sfx('warn'); } break;
+    case 'driftBoost':
+      if (me) { audio.sfx('boost', 0.6 + data.level * 0.2); hud.toast(['', 'DRIFT BOOST', 'SUPER BOOST', 'MEGA BOOST'][data.level], ['', '#4fc3ff', '#ff9a1f', '#d05bff'][data.level]); }
+      break;
+    case 'boostPad': if (me) { audio.sfx('boost', 0.8); hud.toast('BOOST PAD', '#7ff6ff'); } break;
+    case 'perfectLanding': if (me) { hud.toast('PERFECT LANDING!', '#7dff9a'); audio.sfx('boost', 0.7); } break;
+    case 'crashLanding': if (me) { hud.toast('WIPEOUT', '#ff5a3c'); shake = 0.6; } break;
+    case 'splash':
+      emitSplash(fx, r.boat.pos.x, r.boat.pos.y, r.boat.pos.z, data.strength, r.boat);
+      waterSim.slamAt(r.boat, data.strength * 6);
+      audio.sfx('splash', distAtten(r.boat.pos.x, r.boat.pos.z) * data.strength);
+      if (me) shake = Math.max(shake, 0.25 * data.strength);
+      break;
+    case 'explode':
+      explosions.spawn(data.x, data.y, data.z, data.scale || 1);
+      audio.sfx('explode', distAtten(data.x, data.z));
+      {
+        const dd = Math.hypot(data.x - camera.position.x, data.z - camera.position.z);
+        shake = Math.max(shake, 2.2 * clamp(1 - dd / 140, 0, 1));
+      }
+      break;
+    case 'hit':
+      if (me) { hud.toast(data.by && data.by !== r ? `HIT BY ${data.by.name.toUpperCase()}` : 'BOOM', '#ff5a3c'); shake = Math.max(shake, 1.6); }
+      else if (data.by === player) hud.toast(`HIT ${r.name.toUpperCase()}!`, '#ffd54f');
+      break;
+    case 'blocked':
+      if (me) hud.toast('BLOCKED!', '#66ccff');
+      audio.sfx('shield');
+      break;
+    case 'lap':
+      if (me) {
+        const last = data.lap === race.laps - 1;
+        hud.message(last ? 'FINAL LAP' : `LAP ${data.lap + 1}`, 1.4, 'small');
+        hud.toast(fmtTime(data.time), '#ffffff');
+        audio.sfx('lap');
+      }
+      break;
+    case 'finish':
+      if (me) {
+        audio.sfx('finish');
+        hud.message(isRun() ? fmtTime(r.finishTime + run.penalty) : `${ordinal(data.place)}!`, 3, 'go');
+        state = 'finished';
+        finishTimer = 0;
+        player.ai = new AIDriver(player.boat, world, { skill: 0.8 });
+      }
+      break;
+    case 'respawn': if (me) hud.toast('RESPAWN', '#cccccc'); break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// menus
+// ---------------------------------------------------------------------------
+function seg(id, key, parse, after) {
+  for (const b of $(id).querySelectorAll('button')) {
+    b.addEventListener('click', () => {
+      $(id).querySelectorAll('button').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      settings[key] = parse(b.dataset.v);
+      after?.();
+    });
+  }
+}
+seg('diff', 'difficulty', (v) => v);
+seg('laps', 'laps', (v) => parseInt(v, 10));
+seg('mode', 'mode', (v) => v, () => {
+  const isCup = settings.mode === 'cup';
+  const solo = isRun();
+  $('maps').classList.toggle('cup', isCup);
+  $('cupinfo').classList.toggle('hidden', !isCup);
+  $('runinfo').classList.toggle('hidden', !solo);
+  // a speed run is always one lap with no AI
+  $('diff').closest('.row').classList.toggle('menu-hide', solo);
+  $('laps').closest('.row').classList.toggle('menu-hide', solo);
+  for (const c of $('maps').querySelectorAll('.mapcard')) c.classList.toggle('on', isCup || c.dataset.v === settings.map);
+  $('start').textContent = isCup ? 'START CUP' : solo ? 'START RUN' : 'RACE';
+  showBest();
+  if (state === 'menu') buildRacers();
+});
+for (const card of $('maps').querySelectorAll('.mapcard')) {
+  card.addEventListener('click', async () => {
+    if (settings.mode === 'cup' || state !== 'menu') return;
+    settings.map = card.dataset.v;
+    for (const c of $('maps').querySelectorAll('.mapcard')) c.classList.toggle('on', c === card);
+    await loadLevel(settings.map);
+    buildRacers();
+  });
+}
+
+// boat picker: one card per class with stat pips
+{
+  const pips = (n) => '<i class="on"></i>'.repeat(n) + '<i></i>'.repeat(5 - n);
+  $('boats').innerHTML = CLASS_ORDER.map((id, n) => {
+    const c = BOAT_CLASSES[id];
+    return `<button class="boatcard${id === settings.boat ? ' on' : ''}" data-v="${id}">
+      <span class="bidx">${String(n + 1).padStart(2, '0')}</span><div class="boatname">${c.name}</div><div class="boatkind">${c.kind}</div>
+      <div class="stat"><span>SPEED</span><b>${pips(c.stats.speed)}</b></div>
+      <div class="stat"><span>ACCEL</span><b>${pips(c.stats.accel)}</b></div>
+      <div class="stat"><span>HANDLING</span><b>${pips(c.stats.handling)}</b></div></button>`;
+  }).join('');
+  for (const card of $('boats').querySelectorAll('.boatcard')) {
+    card.addEventListener('click', () => {
+      if (state !== 'menu') return;
+      settings.boat = card.dataset.v;
+      localStorage.setItem('tb_boat', settings.boat);
+      for (const c of $('boats').querySelectorAll('.boatcard')) c.classList.toggle('on', c === card);
+      buildRacers();
+    });
+  }
+}
+
+const bestKey = (id) => `tidebreaker.best.${id}`;
+const runKey = (id) => `tidebreaker.speedrun.${id}`;
+function showBest() {
+  for (const el of document.querySelectorAll('[data-best]')) {
+    const solo = isRun();
+    const b = parseFloat(localStorage.getItem((solo ? runKey : bestKey)(el.dataset.best)));
+    el.textContent = isFinite(b) ? `${solo ? 'Best run' : 'Best lap'} ${fmtTime(b)}` : '';
+  }
+  $('best').textContent = '';
+}
+
+async function toMenu() {
+  cup = null;
+  state = 'menu';
+  $('results').classList.add('hidden');
+  $('pause').classList.add('hidden');
+  hud?.show(false);
+  if (settings.mode !== 'cup') await loadLevel(settings.map);
+  $('menu').classList.remove('hidden');
+  showBest();
+  buildRacers();
+}
+
+function startRace() {
+  audio.init();
+  $('menu').classList.add('hidden');
+  $('results').classList.add('hidden');
+  buildRacers();
+  hud.show(true);
+  state = 'countdown';
+  countdown = 0;
+  throttlePressAt = -1;
+  raceClock = 0;
+  camSnap = true;
+  trailMap?.clear(); // fresh water for every race
+  waterSim.clear();
+}
+
+async function startCupRound() {
+  const id = MAP_ORDER[cup.round];
+  $('menu').classList.add('hidden');
+  $('results').classList.add('hidden');
+  await loadLevel(id, `Championship Â· Race ${cup.round + 1}/${MAP_ORDER.length} Â· ${MAPS[id].name}`);
+  startRace();
+  hud.message(`RACE ${cup.round + 1}/${MAP_ORDER.length}`, 1.6, 'small');
+}
+
+$('start').addEventListener('click', () => {
+  if (settings.mode === 'cup') {
+    cup = { round: 0, points: {}, done: false };
+    startCupRound();
+  } else startRace();
+});
+$('again').addEventListener('click', () => {
+  if (cup && !cup.done) { cup.round++; startCupRound(); }
+  else if (cup && cup.done) { cup = { round: 0, points: {}, done: false }; startCupRound(); }
+  else startRace();
+});
+$('tomenu').addEventListener('click', toMenu);
+$('resume').addEventListener('click', () => togglePause(false));
+$('quit').addEventListener('click', toMenu);
+
+let prePause = 'racing';
+function togglePause(on) {
+  if (on && (state === 'racing' || state === 'countdown')) {
+    prePause = state; state = 'paused';
+    $('pause').classList.remove('hidden');
+  } else if (!on && state === 'paused') {
+    state = prePause;
+    $('pause').classList.add('hidden');
+  }
+}
+
+function showRunResults() {
+  const N = level.gates.count;
+  const raw = player.finished ? player.finishTime : race.time;
+  const total = raw + run.penalty;
+  const prev = parseFloat(localStorage.getItem(runKey(level.id)));
+  const newBest = player.finished && (!isFinite(prev) || total < prev);
+  if (newBest) localStorage.setItem(runKey(level.id), String(total));
+  const row = (a, b, cls = '') => `<tr class="${cls}"><td></td><td>${a}</td><td></td><td>${b}</td></tr>`;
+  $('restable').innerHTML = [
+    row('Gates', `${run.passed} / ${N}`),
+    row('Course time', fmtTime(raw)),
+    row(`Missed gates · ${run.missed} × ${RUN_PENALTY}s`, run.penalty ? `+${run.penalty.toFixed(2)}` : '0.00'),
+    row('<b>Final time</b>', `<b>${fmtTime(total)}</b>`, 'me'),
+    row('Best run', fmtTime(newBest ? total : prev)),
+  ].join('');
+  $('restitle').textContent = newBest ? 'NEW RECORD!' : run.missed === 0 ? 'CLEAN RUN!' : 'SPEED RUN';
+  $('ressub').textContent = `${level.map.name} · ${run.missed === 0 ? 'every gate threaded' : `${run.missed} gate${run.missed > 1 ? 's' : ''} missed`}`;
+  $('again').textContent = 'RUN AGAIN';
+  $('results').classList.remove('hidden');
+}
+
+function showResults() {
+  state = 'results';
+  if (isRun()) { showRunResults(); return; }
+  const ranked = race.rank();
+  const avgLap = (r) => (r.lapTimes.length ? r.lapTimes.reduce((a, b) => a + b, 0) / r.lapTimes.length : 70);
+  const timeOf = (r) => (r.finished ? fmtTime(r.finishTime) : '~' + fmtTime(race.time + (race.laps - r.progress) * avgLap(r)));
+  const dot = (r) => `<span class="dot" style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${r.color};margin-right:8px"></span>`;
+
+  // personal best for this map
+  const best = Math.min(...player.lapTimes);
+  const prev = parseFloat(localStorage.getItem(bestKey(level.id)));
+  const newBest = isFinite(best) && (!isFinite(prev) || best < prev);
+  if (newBest) localStorage.setItem(bestKey(level.id), String(best));
+
+  let rows;
+  if (cup) {
+    ranked.forEach((r, i) => { cup.points[r.name] = (cup.points[r.name] || 0) + CUP_POINTS[i]; });
+    const last = cup.round === MAP_ORDER.length - 1;
+    cup.done = last;
+    const standings = racers.slice().sort((a, b) => cup.points[b.name] - cup.points[a.name]);
+    const racePos = new Map(ranked.map((r, i) => [r, i]));
+    rows = standings.map((r, i) => `<tr class="${r === player ? 'me' : ''}"><td>${i + 1}</td><td>${dot(r)}${r.name}</td><td style="opacity:.7">${ordinal(racePos.get(r) + 1)} Â· ${timeOf(r)}</td><td style="opacity:.8">+${CUP_POINTS[racePos.get(r)]}</td><td class="pts">${cup.points[r.name]}</td></tr>`);
+    const myRank = standings.indexOf(player) + 1;
+    if (last) {
+      $('restitle').textContent = myRank === 1 ? 'CHAMPION!' : `CUP: ${ordinal(myRank)} OVERALL`;
+      $('ressub').textContent = `Championship final standings Â· ${standings[0].name === 'YOU' ? 'you take the cup' : `${standings[0].name} takes the cup`}`;
+      $('again').textContent = 'NEW CUP';
+    } else {
+      $('restitle').textContent = `RACE ${cup.round + 1}: ${ordinal(player.position)}`;
+      $('ressub').textContent = `Championship standings after ${level.map.name} Â· next: ${MAPS[MAP_ORDER[cup.round + 1]].name}`;
+      $('again').textContent = 'NEXT RACE';
+    }
+  } else {
+    rows = ranked.map((r) => {
+      const bl = r.lapTimes.length ? fmtTime(Math.min(...r.lapTimes)) : '--';
+      return `<tr class="${r === player ? 'me' : ''}"><td>${r.position}</td><td>${dot(r)}${r.name}</td><td style="opacity:.7">best ${bl}</td><td>${timeOf(r)}</td></tr>`;
+    });
+    $('restitle').textContent = player.position === 1 ? 'VICTORY!' : `FINISHED ${ordinal(player.position)}`;
+    $('ressub').textContent = level.map.name;
+    $('again').textContent = 'RACE AGAIN';
+  }
+  if (newBest) $('ressub').textContent += ` Â· NEW BEST LAP ${fmtTime(best)}`;
+  $('restable').innerHTML = rows.join('');
+  $('results').classList.remove('hidden');
+}
+
+// ---------------------------------------------------------------------------
+// camera
+// ---------------------------------------------------------------------------
+let camSnap = true;
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+const camOff = new THREE.Vector3(), _tmpOff = new THREE.Vector3();
+let camHeading = 0;
+const _v = new THREE.Vector3();
+function updateCamera(dt, t) {
+  const dc = window.__debugCam;
+  if (dc) {
+    camera.position.set(dc.x, dc.h, dc.z + 0.01);
+    if (dc.lx !== undefined) camera.lookAt(dc.lx, dc.ly ?? 0, dc.lz);
+    else camera.lookAt(dc.x, 0, dc.z);
+    camera.fov = 60; camera.updateProjectionMatrix();
+    return;
+  }
+  if (state === 'menu' || state === 'loading' || !player) {
+    if (level.map.style) {
+      // slow fly-through down the canals / canyon
+      const f = (t * 0.0045) % 1;
+      const p = world.track.at(f, {}), q = world.track.at((f + 0.025) % 1, {});
+      const lp = world.terrain.levelAt(p.x, p.z), lq = world.terrain.levelAt(q.x, q.z);
+      camera.position.set(p.x, lp + 7 + Math.sin(t * 0.3) * 1.5, p.z);
+      camera.lookAt(q.x, lq + 3, q.z);
+    } else {
+      const p = world.track.at(0.99, {});
+      const a = t * 0.06;
+      camera.position.set(p.x + Math.cos(a) * 70, 22 + Math.sin(t * 0.2) * 4, p.z + Math.sin(a) * 70);
+      camera.lookAt(p.x, 2, p.z);
+    }
+    camera.up.set(0, 1, 0);
+    camera.fov = 60; camera.updateProjectionMatrix();
+    camSnap = true;
+    return;
+  }
+  const b = player.boat;
+  const heading = Math.atan2(b.fwd.z, b.fwd.x);
+  if (camSnap) camHeading = heading;
+  let d = heading - camHeading;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  camHeading += d * (1 - Math.exp(-dt * (b.stunTime > 0 ? 1.5 : 5)));
+  const fx_ = Math.cos(camHeading), fz = Math.sin(camHeading);
+  const speed = b.speed;
+  const presets = [
+    // low and close: the boat fills the frame and the water rushes past
+    { back: 7 + speed * 0.05, up: 2.5, look: 8, lift: 1.0 },
+    { back: 17 + speed * 0.1, up: 6.5, look: 10, lift: 1.0 },
+    { back: -0.2, up: 1.55, look: 30, lift: 0.9 },
+  ];
+  const P = presets[camMode];
+  _v.set(b.pos.x - fx_ * P.back, b.pos.y + P.up, b.pos.z - fz * P.back);
+  if (camMode === 2) _v.copy(b.pos).addScaledVector(b.up, 1.55).addScaledVector(b.fwd, -0.1);
+  else {
+    // a wall between boat and camera (tall canyon walls in a corner):
+    // slide the camera in along the boom instead of popping up over the rim
+    const ox = b.pos.x, oy = b.pos.y + 1.5, oz = b.pos.z;
+    for (let s = 1; s <= 12; s++) {
+      const f = s / 12;
+      const x = ox + (_v.x - ox) * f, y = oy + (_v.y - oy) * f, z = oz + (_v.z - oz) * f;
+      if (world.terrain.heightAt(x, z) > y - 1.2) {
+        const g = Math.max(0.25, (s - 1.5) / 12);
+        _v.set(ox + (_v.x - ox) * g, oy + (_v.y - oy) * g, oz + (_v.z - oz) * g);
+        break;
+      }
+    }
+  }
+  const minY = Math.max(world.waves.heightAt(_v.x, _v.z, world.time), world.terrain.heightAt(_v.x, _v.z)) + 1.0;
+  if (_v.y < minY) _v.y = minY;
+  // smooth the camera's offset from the boat, not its world position, so
+  // speed doesn't drag it further back (the boat stays big in frame)
+  const k = camSnap || camMode === 2 ? 1 : 1 - Math.exp(-dt * 6);
+  camOff.lerp(_tmpOff.subVectors(_v, b.pos), k);
+  camPos.copy(b.pos).add(camOff);
+  if (camPos.y < minY) camPos.y = minY;
+  if (camSnap) { camPos.copy(_v); camOff.subVectors(_v, b.pos); }
+  const look = _v.set(b.pos.x + fx_ * P.look, b.pos.y + P.lift, b.pos.z + fz * P.look);
+  if (camMode === 2) look.copy(b.pos).addScaledVector(b.fwd, P.look).addScaledVector(b.up, 1.2);
+  camLook.lerp(look, camSnap || camMode === 2 ? 1 : 1 - Math.exp(-dt * 10));
+  camSnap = false;
+  camera.position.copy(camPos);
+  if (shake > 0) {
+    camera.position.x += (Math.random() - 0.5) * shake;
+    camera.position.y += (Math.random() - 0.5) * shake;
+    shake = Math.max(0, shake - dt * 1.8);
+  }
+  camera.lookAt(camLook);
+  if (camMode === 2) camera.up.copy(b.up); else camera.up.set(0, 1, 0);
+  const targetFov = 64 + clamp(speed / 40, 0, 1) * 10 + (b.boostTime > 0 ? 8 : 0);
+  camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-dt * 4));
+  camera.updateProjectionMatrix();
+}
+
+// ---------------------------------------------------------------------------
+// main loop
+// ---------------------------------------------------------------------------
+let last = performance.now();
+let acc = 0;
+let hudTimer = 0;
+let lastCount = -1;
+let ranked = [];
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!level) return;
+  const ctl = input.read(dt);
+  if (ctl.pause) togglePause(state !== 'paused');
+  if (ctl.mute) audio.setMuted(!audio.muted);
+  if (ctl.camera) { camMode = (camMode + 1) % 3; camSnap = true; }
+  if (state === 'paused') { render(); return; }
+
+  const racing = state === 'countdown' || state === 'racing' || state === 'finished';
+
+  // ---- countdown & rocket start
+  if (state === 'countdown') {
+    countdown += dt;
+    const n = 3 - Math.floor(countdown);
+    if (n !== lastCount && n > 0) { hud.message(String(n), 0.9); audio.sfx('count'); lastCount = n; }
+    if (ctl.throttle > 0.5 && throttlePressAt < 0) throttlePressAt = countdown;
+    if (ctl.throttle <= 0.5) throttlePressAt = -1;
+    if (countdown >= 3) {
+      state = 'racing';
+      lastCount = -1;
+      hud.message('GO!', 1, 'go');
+      audio.sfx('go');
+      for (const r of racers) r.boat.locked = false;
+      if (throttlePressAt >= 2.45 && throttlePressAt <= 3.0) {
+        player.boat.boost(1.5, 0.85); hud.toast('ROCKET START!', '#ffd54f'); audio.sfx('boost');
+      } else if (throttlePressAt >= 0 && throttlePressAt < 1.7) {
+        player.boat.stunTime = 1.0; hud.toast('FLOODED THE ENGINE', '#ff5a3c');
+      }
+      for (const r of racers) if (r.ai && Math.random() < r.ai.rocketChance) r.boat.boost(1.5, 0.85);
+    }
+  }
+  if (state === 'racing' || state === 'finished') raceClock += dt;
+
+  // ---- controls
+  if (racing) {
+    if (!player.ai) {
+      const c = player.boat.controls;
+      c.throttle = ctl.throttle; c.steer = ctl.steer; c.trim = ctl.trim; c.airPitch = ctl.airPitch;
+      if (ctl.item && state === 'racing') items.use(player, ranked);
+      if (ctl.respawn && state === 'racing') race.respawn(player);
+    }
+    const boats = racers.map((r) => r.boat);
+    for (const r of racers) {
+      if (r.ai) {
+        r.ai.update(dt, boats);
+        if (state === 'countdown') { r.boat.controls.throttle = 0; }
+        const gap = r.progress - player.progress;
+        r.boat.thrustMult = r.isPlayer ? 1 : clamp(1 - gap * 0.5, 0.94, 1.06);
+      }
+    }
+  } else {
+    for (const r of racers) { r.boat.controls.throttle = 0; r.boat.controls.steer = 0; }
+  }
+
+  // ---- physics
+  acc += dt;
+  let steps = 0;
+  const boats = racers.map((r) => r.boat);
+  while (acc >= DT && steps < 8) {
+    world.time += DT;
+    world.waves.time = world.time;
+    for (const b of boats) b.step(DT, world);
+    collideBoats(boats, DT, (a, b, v) => { if (a === player.boat || b === player.boat) { audio.sfx('bump', clamp(v / 10, 0.2, 1)); shake = Math.max(shake, 0.15); } });
+    acc -= DT; steps++;
+  }
+  if (steps === 8) acc = 0;
+
+  // ---- race logic
+  if (racing) race.time = raceClock;
+  for (const r of racers) {
+    r.boat.update(dt);
+    if (racing) {
+      race.updateProgress(r);
+      if (state !== 'countdown') race.updateMechanics(r, dt);
+    }
+  }
+  const solo = isRun();
+  if (racing) {
+    ranked = race.rank();
+    if (state !== 'countdown' && !solo) {
+      items.update(dt, racers, ranked, world.time);
+      for (const r of racers) if (r.ai && !r.isPlayer) items.aiUse(r, ranked);
+    }
+  }
+  // ---- speed run gates: judged as the player's track position passes each one
+  if (solo && level.gates) {
+    if (state === 'racing' && player.lap === 0) {
+      level.gates.judge(player.frac, player.boat.pos.x, player.boat.pos.z, (ok, n) => {
+        if (ok) {
+          run.passed++;
+          audio.sfx('pickup');
+          hud.toast(`GATE ${n}`, '#7dff9a');
+        } else {
+          run.missed++;
+          run.penalty += RUN_PENALTY;
+          audio.sfx('warn');
+          hud.toast(`MISSED +${RUN_PENALTY}s`, '#ff5a3c');
+        }
+      });
+    }
+    level.gates.update(dt, world.time);
+  }
+  if (state === 'finished') {
+    finishTimer += dt;
+    if (finishTimer > (solo ? 3.5 : 5) || (!solo && racers.every((r) => r.finished))) showResults();
+  }
+
+  // ---- visuals
+  for (const r of racers) {
+    const b = r.boat, m = r.mesh;
+    m.position.copy(b.pos);
+    m.quaternion.copy(b.quat);
+    m.userData.engine.rotation.y = -b.steerAngle * 0.8;
+    m.userData.shield.visible = b.shieldTime > 0;
+    const near = b.pos.distanceToSquared(camera.position) < 300 * 300;
+    if (near) emitBoatFx(fx, b, dt, r.driftLevel, m.userData.hull);
+    m.userData.exhaust?.update(dt, world.time, b.controls.throttle, b.boostTime > 0, b.pos.distanceToSquared(camera.position) < 450 * 450);
+    // the wave sim (near) and the trail map (everywhere) draw the wakes now
+    r.wake.mesh.visible = false;
+  }
+  fx.update(dt);
+  explosions.updateDamage(racers, dt, camera);
+  explosions.update(dt, camera);
+  waterSim.update(dt, player ? player.boat.pos : camera.position, racers);
+  trailMap?.update(dt, racers);
+  level.water.update(world.time, camera);
+  TERRAIN_TIME.value = world.time;
+  level.vegetation?.update(camera.position);
+  level.resort?.update(dt, camera.position);
+  level.props.update(world.time, camera.position);
+  level.decor?.update(dt, camera.position);
+  level.canyon?.update(world.time, fx, dt, camera.position);
+  level.cliffKit?.update(camera.position);
+  level.dust?.update(dt, camera.position, world.time);
+  shimmer.uniforms.uTime.value = world.time;
+  updateCamera(dt, now / 1000);
+  const focus = player ? player.boat.pos : camera.position;
+  _sunFocus.copy(focus);
+  if (snapSun) {
+    // snap the shadow box to whole shadow-map texels in light space: no crawling edges
+    _sunZ.copy(sunDir); _sunX.set(0, 1, 0).cross(_sunZ).normalize(); _sunY.crossVectors(_sunZ, _sunX);
+    const a = Math.round(_sunFocus.dot(_sunX) / shadowTexel) * shadowTexel;
+    const b = Math.round(_sunFocus.dot(_sunY) / shadowTexel) * shadowTexel;
+    const c = _sunFocus.dot(_sunZ);
+    _sunFocus.set(0, 0, 0).addScaledVector(_sunX, a).addScaledVector(_sunY, b).addScaledVector(_sunZ, c);
+  }
+  sun.position.copy(_sunFocus).addScaledVector(sunDir, 250);
+  sun.target.position.copy(_sunFocus);
+
+  if (player && racing) {
+    audio.update(player.boat, state !== 'countdown');
+    hudTimer -= dt;
+    if (hudTimer <= 0) {
+      hudTimer = 1 / 15;
+      if (solo) {
+        // the clock includes penalties; the finished time freezes on the line
+        const t = player.finished ? player.finishTime : raceClock;
+        hud.update(1 / 15, player, ranked, race, t + run.penalty);
+        $('gatenum').textContent = run.passed;
+        $('gatetotal').textContent = level.gates.count;
+        $('penalty').textContent = run.penalty ? `+${run.penalty}s penalty` : '';
+        $('laptimes').innerHTML = '';
+      } else hud.update(1 / 15, player, ranked, race, raceClock);
+      hud.drawMinimap(racers, player, items, solo ? level.gates : null);
+    }
+  }
+  render();
+}
+
+$('loadtext').textContent = 'Fuelling the boats…';
+setTerrainAnisotropy(renderer.capabilities.getMaxAnisotropy());
+await Promise.all([preloadBoatModels(), preloadTerrainTextures(), preloadBoulders(), preloadHdris(), preloadVegetation(renderer), preloadCliffKit(), preloadResort()]);
+await loadLevel(settings.map);
+toMenu();
+requestAnimationFrame(frame);
+
+// debug handle
+window.__game = {
+  autopilot(skill = 1, useShortcut = false) { player.ai = new AIDriver(player.boat, world, { skill, useShortcut });player.ai.latAccel = BOAT_CLASSES[player.boat.classId].aiLatAccel; },
+  useItem() { items.use(player, ranked); },
+  async load(id) { settings.map = id; await loadLevel(id); buildRacers(); },
+  get world() { return world; }, get racers() { return racers; }, get player() { return player; }, get state() { return state; },
+  boom(dist = 20, scale = 1) { const b = player.boat; explosions.spawn(b.pos.x + b.fwd.x * dist, b.pos.y, b.pos.z + b.fwd.z * dist, scale); },
+  explosions,
+  // debug: blow up racer i (0 = player) with a mine-style hit + explosion
+  hit(i = 0) { const r = racers[i]; if (!r) return; r.boat.shieldTime = 0; items.hit(r, null, 'mine'); onEvent('explode', null, { x: r.boat.pos.x, y: r.boat.pos.y, z: r.boat.pos.z }); },
+  get cup() { return cup; }, scene, camera, renderer, waterSim,
+};
