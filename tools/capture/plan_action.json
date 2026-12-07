@@ -1,0 +1,20 @@
+{
+ "fps": 60,
+ "output": "out/Tidebreaker_Action_4K.mp4",
+ "join": "cut",
+ "fadeIn": 0.25,
+ "fadeOut": 1.2,
+ "segments": [
+  {
+   "name": "canyonX4K",
+   "audio": "out/canyonX4K/audio.wav"
+  },
+  {
+   "name": "lagoonX4K",
+   "audio": "out/lagoonX4K/audio.wav",
+   "join": "dip",
+   "fade": 0.35
+  }
+ ],
+ "gainDb": -1.2
+}

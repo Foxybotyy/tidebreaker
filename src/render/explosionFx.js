@@ -46,7 +46,7 @@ const NOISE3_GLSL = /* glsl */ `
 
 function puffMaterial() {
   return new THREE.ShaderMaterial({
-    uniforms: { uSunV: { value: new THREE.Vector3(0, 1, 0) }, uTint: FX_TINT, uCamRot: { value: new THREE.Matrix3() } },
+    uniforms: { uSunV: { value: new THREE.Vector3(0, 1, 0) }, uTint: FX_TINT, uCamRot: { value: new THREE.Matrix3() }, uHeat: { value: 1 } },
     vertexShader: /* glsl */ `
       attribute vec4 aPos;   // xyz centre, w size
       attribute vec4 aData;  // t (0..1 age), seed, kind, alpha
@@ -65,7 +65,7 @@ function puffMaterial() {
       }`,
     fragmentShader: /* glsl */ `
       varying vec2 vUv; varying float vT; varying float vSeed; varying float vKind; varying float vA;
-      uniform vec3 uSunV; uniform vec3 uTint; uniform mat3 uCamRot;
+      uniform vec3 uSunV; uniform vec3 uTint; uniform mat3 uCamRot; uniform float uHeat;
       ${NOISE_GLSL}
       ${NOISE3_GLSL}
       vec3 fireRamp(float h) {
@@ -86,7 +86,7 @@ function puffMaterial() {
           float g = exp(-r2 * 3.2) * edge;
           float core = exp(-r2 * 14.0) * edge;
           vec3 col = vec3(18.0, 12.0, 6.0) * g + vec3(30.0) * core;
-          gl_FragColor = vec4(col * vA, 0.0);
+          gl_FragColor = vec4(col * vA * uHeat, 0.0);
           #include <colorspace_fragment>
           return;
         }
@@ -134,7 +134,7 @@ function puffMaterial() {
           float cov = 1.0 - trans;
           if (cov < 0.004) discard;
           float hotAvg = hotW / max(cov, 1e-3);
-          gl_FragColor = vec4(acc * vA, cov * vA * (1.0 - 0.75 * hotAvg));
+          gl_FragColor = vec4(acc * vA * mix(1.0, uHeat, hotAvg), cov * vA * (1.0 - 0.75 * hotAvg));
           #include <colorspace_fragment>
           return;
         }
@@ -412,10 +412,13 @@ export class ExplosionFx {
     const s = scale * 1.45;
 
     // flash + light (HDR, pumps bloom)
-    this._puff(3, x, wy + 2.0, z, 0, 0, 0, 34 * s, 0.45, 0.38, 0, 1, 0, 0);
-    this._puff(3, x, wy + 2.5, z, 0, 0, 0, 15 * s, 0.25, 0.2, 0, 1, 0, 0);
+    // flashSize / flashTime: trailer capture trims the flash (a close blast in slow
+    // motion would otherwise white out the frame for seconds)
+    const fs = this.flashSize ?? 1, ft = this.flashTime ?? 1;
+    this._puff(3, x, wy + 2.0, z, 0, 0, 0, 34 * s * fs, 0.45 * ft, 0.38 * ft, 0, 1, 0, 0);
+    this._puff(3, x, wy + 2.5, z, 0, 0, 0, 15 * s * fs, 0.25 * ft, 0.2 * ft, 0, 1, 0, 0);
     const l = this.lights[this.lightCur]; this.lightCur = (this.lightCur + 1) % this.lights.length;
-    l.position.set(x, wy + 5, z); l.userData.age = 0; l.userData.peak = 7000 * s;
+    l.position.set(x, wy + 5, z); l.userData.age = 0; l.userData.peak = 7000 * s * fs;
 
     // fireball core: a few huge hot lobes that swell and lift
     for (let i = 0; i < 6; i++) {
@@ -553,6 +556,7 @@ export class ExplosionFx {
     // sun in view space
     this._sunV.copy(FX_SUN.value).transformDirection(camera.matrixWorldInverse);
     this.puffMat.uniforms.uSunV.value.copy(this._sunV);
+    this.puffMat.uniforms.uHeat.value = this.heat ?? 1; // <1 tames the white-hot core (trailer capture)
     this.puffMat.uniforms.uCamRot.value.setFromMatrix4(camera.matrixWorld);
 
     // ---- point lights

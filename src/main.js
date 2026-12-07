@@ -574,12 +574,25 @@ function onEvent(type, r, data) {
       if (me) shake = Math.max(shake, 0.25 * data.strength);
       break;
     case 'explode':
+      if (cine?.recording) {
+        // keep close blasts readable: smaller flash when near the lens, and the flash
+        // lasts the same on screen in slow motion
+        const dc = Math.hypot(data.x - camera.position.x, data.z - camera.position.z);
+        explosions.flashSize = clamp(0.3 + dc / 160, 0.3, 1);
+        explosions.flashTime = clamp(cineTimeScale(cine.frame / cine.fps) * 1.3, 0.35, 1);
+      } else { explosions.flashSize = 1; explosions.flashTime = 1; }
       explosions.spawn(data.x, data.y, data.z, data.scale || 1);
       if (cine?.recording) {
         // for the offline sound track: distance from the lens and stereo position
         const d = Math.hypot(data.x - camera.position.x, (data.y || 0) - camera.position.y, data.z - camera.position.z);
         _cv.set(data.x, data.y || 0, data.z);
         cine.tel.events.push({ t: cine.frame / cine.fps, type: 'explode', d: +d.toFixed(1), pan: +screenPan(_cv).toFixed(3), scale: data.scale || 1 });
+      }
+      if (cine?.recording) {
+        // a blast close to the lens kicks the camera
+        const d = Math.hypot(data.x - camera.position.x, (data.y || 0) - camera.position.y, data.z - camera.position.z);
+        const k = clamp(1 - d / 90, 0, 1);
+        if (k > 0) cineKick(5 * k * (data.scale || 1), 1.2 * k * k + 0.15 * k);
       }
       audio.sfx('explode', distAtten(data.x, data.z));
       {
@@ -588,6 +601,12 @@ function onEvent(type, r, data) {
       }
       break;
     case 'hit':
+      if (cine?.recording) {
+        const bp = r.boat.pos;
+        const dl = bp.distanceTo(camera.position);
+        cine.tel.events.push({ t: cine.frame / cine.fps, type: 'launch', d: +dl.toFixed(1), pan: +screenPan(bp).toFixed(3) });
+        if (cine.autoSlow?.hit && dl < 90) cineAutoSlow(cine.autoSlow.hit);
+      }
       if (me) { hud.toast(data.by && data.by !== r ? `HIT BY ${data.by.name.toUpperCase()}` : 'BOOM', '#ff5a3c'); shake = Math.max(shake, 1.6); }
       else if (data.by === player) hud.toast(`HIT ${r.name.toUpperCase()}!`, '#ffd54f');
       break;
@@ -1160,7 +1179,8 @@ function setRenderSize(w, h) {
 function heroRacer() { return (cine?.heroIndex != null && racers[cine.heroIndex]) || player; }
 function cineCamera(dt) {
   const boats = racers.map((r) => r.boat);
-  cine.director.update(dt, { camera, world: { terrain: world.terrain, waves: world.waves, track: world.track, time: world.time }, boats, heroIndex: racers.indexOf(heroRacer()) });
+  if (cine.reinit) { cine.director.reinit?.(); cine.reinit = false; }
+  cine.director.update(dt, { camera, world: { terrain: world.terrain, waves: world.waves, track: world.track, time: world.time }, boats, heroIndex: racers.indexOf(heroRacer()), videoDt: cine.vdt ?? dt });
   // never let the lens pass through another boat (pack racing, ramps)
   const hb = heroRacer().boat, p = camera.position;
   for (const b of boats) {
@@ -1177,6 +1197,77 @@ function cineCamera(dt) {
     const d = Math.hypot(dx, dy, dz), R = 4.6;
     if (d < R && d > 1e-3) { const k = R / d; p.set(q.x + dx * k, q.y + dy * k, q.z + dz * k); }
   }
+  // FOV punches and impact shake (video time, so they read the same in slow motion)
+  const now = cine.frame / cine.fps;
+  let fk = 0, sk = 0;
+  cine.kicks = cine.kicks.filter((k) => now - k.t0 < 2.5);
+  for (const k of cine.kicks) {
+    const a = now - k.t0;
+    fk += k.fov * (a < 0.07 ? a / 0.07 : Math.exp(-(a - 0.07) / 0.32));
+    sk += k.shake * Math.exp(-a / 0.35);
+  }
+  if (fk || sk) {
+    if (sk > 0.002) {
+      const n = (f, o) => Math.sin(now * f + o) * 0.6 + Math.sin(now * f * 2.3 + o * 1.7) * 0.4;
+      const amp = Math.min(sk, 2);
+      camera.position.x += n(47, 1) * 0.16 * amp;
+      camera.position.y += n(53, 2) * 0.12 * amp;
+      camera.position.z += n(41, 3) * 0.16 * amp;
+      camera.rotateZ(n(37, 4) * 0.022 * amp);
+      camera.rotateX(n(43, 5) * 0.012 * amp);
+    }
+    camera.fov = clamp(camera.fov + fk, 15, 100);
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld(true);
+  }
+}
+function cineAutoSlow(o) {
+  const t = cine.frame / cine.fps;
+  if (cineTimeScale(t) < 0.99 || t - (cine.lastAuto ?? -9) < (o.gap ?? 2)) return;
+  cine.lastAuto = t;
+  cine.slows.push({ t0: t, scale: o.scale ?? 0.25, in: o.in ?? 0.1, hold: o.hold ?? 1.2, out: o.out ?? 0.4 });
+}
+function cineKick(fov = 6, shake = 0.5) { if (cine) cine.kicks.push({ t0: cine.frame / cine.fps, fov, shake }); }
+// slow-motion curve at video time t: 1 = real time
+function cineTimeScale(t) {
+  let ts = 1;
+  for (const s of cine.slows) {
+    const a = t - s.t0, inn = s.in ?? 0.12, hold = s.hold ?? 1, out = s.out ?? 0.35, sc = s.scale ?? 0.25;
+    if (a < 0 || a > inn + hold + out) continue;
+    let k;
+    if (a < inn) k = a / inn; else if (a < inn + hold) k = 1; else k = 1 - (a - inn - hold) / out;
+    k = k * k * (3 - 2 * k);
+    ts = Math.min(ts, 1 + (sc - 1) * k);
+  }
+  return ts;
+}
+// put a racer on the track at fraction f, lane metres right of the line, moving at speed
+function cinePlace(r, f, lane, speed) {
+  const tr = world.track, p = tr.at(((f % 1) + 1) % 1, {});
+  const x = p.x + p.nx * lane, z = p.z + p.nz * lane;
+  const b = r.boat;
+  b.place(x, world.waves.heightAt(x, z, world.time) + 0.1, z, Math.atan2(p.tz, p.tx));
+  b.vel.set(p.tx * speed, 0, p.tz * speed);
+  b.stunTime = 0; b.recoverTime = 0; b.launchTime = 0; b.boostTime = 0; b.shieldTime = 0;
+  r.idx = tr.nearest(x, z).idx; r.frac = r.idx / tr.count;
+  r.offTrack = 0; r.flipped = 0; r.wrongWay = 0; r.beached = 0; r.airTime = 0; r.burn = 0; r.scorch = 0;
+  r.item = null;
+  r.ai?.reset();
+}
+// the rival best placed in the current frame: on screen, in range of the lens
+function cinePickRival(e) {
+  const h = heroRacer();
+  let best = null, bd = 1e9;
+  for (const r of racers) {
+    if (r === h || r.boat.recoverTime > 0 || r.finished) continue;
+    const bp = r.boat.pos, d = bp.distanceTo(camera.position);
+    if (d < (e.min ?? 6) || d > (e.max ?? 120)) continue;
+    _cv.copy(bp).project(camera);
+    if (_cv.z > 1 || Math.abs(_cv.x) > (e.frame ?? 0.8) || Math.abs(_cv.y) > 0.85) continue;
+    const score = Math.abs(d - (e.dist ?? 25)) + Math.abs(_cv.x) * 10;
+    if (score < bd) { bd = score; best = r; }
+  }
+  return best;
 }
 const _cv = new THREE.Vector3();
 function screenPan(p) { _cv.copy(p).project(camera); return clamp(_cv.x, -1, 1); }
@@ -1196,20 +1287,99 @@ function cineRecord(dt) {
   others.sort((a, b) => a.d - b.d);
   c.tel.frames.push({
     t: +(c.frame / c.fps).toFixed(4), spd: +h.speed.toFixed(2), thr: +Math.max(0, h.controls.throttle).toFixed(2), boost: h.boostTime > 0 ? 1 : 0,
-    yaw: +h.angVel.y.toFixed(3), air: h.airTime > 0 ? 1 : 0, wet: +h.wet.toFixed(2), camDist: +camDist.toFixed(2), camRelV: +clamp(relV, -120, 120).toFixed(2),
-    pan: +screenPan(h.pos).toFixed(3), others: others.slice(0, 7),
+    yaw: +h.angVel.y.toFixed(3), air: heroRacer().airTime > 0 ? 1 : 0, wet: +h.wet.toFixed(2), camDist: +camDist.toFixed(2), camRelV: +clamp(relV, -120, 120).toFixed(2),
+    pan: +screenPan(h.pos).toFixed(3), others: others.slice(0, 7), ts: +(c.ts ?? 1).toFixed(3), cut: c.director.cut ? 1 : 0,
   });
+  const now = c.frame / c.fps;
+  for (const r of racers) {
+    const b = r.boat, st = c.rs.get(r) || { air: false, d: 1e9, relV: 0, last: -9 };
+    const d = b.pos.distanceTo(camera.position), relV = (st.d - d) / dt;
+    if (st.air && r.airTime === 0 && st.airT > 0.4 && Math.abs(b.vel.y) > 3) c.tel.events.push({ t: now, type: 'splash', d: +d.toFixed(1), pan: +screenPan(b.pos).toFixed(3), v: +Math.abs(b.vel.y).toFixed(1) });
+    if (st.relV > 8 && relV <= 0 && d < 11 && now - st.last > 1 && !c.director.cut) {
+      c.tel.events.push({ t: now, type: 'whoosh', d: +d.toFixed(1), pan: +screenPan(b.pos).toFixed(3), v: +st.relV.toFixed(1) });
+      st.last = now;
+    }
+    st.airT = r.airTime > 0 ? r.airTime : st.air ? st.airT : 0;
+    st.air = r.airTime > 0; st.d = d; st.relV = c.director.cut ? 0 : relV;
+    c.rs.set(r, st);
+  }
   // hero boost ignition / landing slam
   if (h.boostTime > 0 && !c.wasBoost) c.tel.events.push({ t: c.frame / c.fps, type: 'boost' });
-  if (c.wasAir && h.airTime === 0) c.tel.events.push({ t: c.frame / c.fps, type: 'land', v: +Math.abs(h.vel.y).toFixed(2) });
-  c.wasBoost = h.boostTime > 0; c.wasAir = h.airTime > 0;
+  const hAir = heroRacer().airTime > 0;
+  if (c.wasAir && !hAir) c.tel.events.push({ t: c.frame / c.fps, type: 'land', v: +Math.abs(h.vel.y).toFixed(2) });
+  // slow motion on the hero's take-off
+  if (!c.wasAir && hAir && c.autoSlow?.jump && h.speed > 20 && world.ramps.some((rp) => Math.hypot(rp.x - h.pos.x, rp.z - h.pos.z) < rp.length * 1.5)) cineAutoSlow(c.autoSlow.jump);
+  c.wasBoost = h.boostTime > 0; c.wasAir = hAir;
 }
 function cineEvent(e) {
   const h = heroRacer();
   const hb = h.boat;
   if (e.do === 'boost') hb.boost(e.time ?? 2.5, e.power ?? 0.9);
-  else if (e.do === 'torpedo') { h.item = 'torpedo'; items.use(h, ranked); }
-  else if (e.do === 'mine') { h.item = 'mine'; items.use(h, ranked); }
+  else if (e.do === 'torpedo' || e.do === 'strike') {
+    // fire a torpedo; 'strike' locks it onto the rival best placed in the shot
+    const target = e.do === 'strike' ? cinePickRival(e) : null;
+    h.item = 'torpedo'; items.use(h, ranked);
+    const tp = items.torpedoes[items.torpedoes.length - 1];
+    if (tp && target) tp.target = target;
+    if (tp && e.speed) tp.speed = e.speed;
+    cine.tel.events.push({ t: cine.frame / cine.fps, type: 'fire', kind: 'torpedo', d: +hb.pos.distanceTo(camera.position).toFixed(1), pan: +screenPan(hb.pos).toFixed(3) });
+    if (e.punch !== false) cineKick(e.punch ?? 4, 0.35);
+  } else if (e.do === 'mine') {
+    h.item = 'mine'; items.use(h, ranked);
+    const m = items.mines[items.mines.length - 1];
+    if (m && e.arm != null) m.arm = e.arm;
+    if (m && e.trap) {
+      let best = null, bd = 1e9;
+      for (const r of racers) {
+        if (r === h) continue;
+        const dx = r.boat.pos.x - hb.pos.x, dz = r.boat.pos.z - hb.pos.z, d = Math.hypot(dx, dz);
+        if (dx * hb.fwd.x + dz * hb.fwd.z < 0 && d < 60 && d < bd) { bd = d; best = r; }
+      }
+      if (best) {
+        const rb = best.boat, k = bd * (e.lead ?? 0.5);
+        m.x = rb.pos.x + rb.vel.x / Math.max(rb.speed, 1) * k; m.z = rb.pos.z + rb.vel.z / Math.max(rb.speed, 1) * k;
+      }
+    }
+    cine.tel.events.push({ t: cine.frame / cine.fps, type: 'fire', kind: 'mine', d: +hb.pos.distanceTo(camera.position).toFixed(1), pan: +screenPan(hb.pos).toFixed(3) });
+  } else if (e.do === 'blast') {
+    // a rival in frame is blown into the air
+    const r = cinePickRival(e);
+    if (r) {
+      r.boat.shieldTime = 0;
+      items.hit(r, h, 'torpedo');
+      if (e.power) r.boat.vel.y *= e.power;
+      onEvent('explode', null, { x: r.boat.pos.x, y: r.boat.pos.y, z: r.boat.pos.z, scale: e.scale ?? 1.3 });
+    }
+  } else if (e.do === 'slowmo') cine.slows.push({ t0: cine.frame / cine.fps, scale: e.scale, in: e.in, hold: e.hold, out: e.out });
+  else if (e.do === 'punch') {
+    cineKick(e.fov ?? 6, e.shake ?? 0.6);
+    cine.tel.events.push({ t: cine.frame / cine.fps, type: 'impact', strength: e.shake ?? 0.6 });
+  } else if (e.do === 'stage') {
+    // reposition the pack for the next take: hero at track fraction f (or before a ramp),
+    // rivals at metres along the track from the hero
+    const tr = world.track;
+    let f = e.f ?? 0, lane = e.lane ?? 0;
+    if (e.ramp != null) {
+      const rp = world.ramps[e.ramp];
+      const nr = tr.nearest(rp.x, rp.z);
+      f = nr.frac - (e.before ?? 60) / tr.length;
+      lane = e.lane ?? nr.lateral;
+    }
+    cinePlace(h, f, lane, e.speed ?? 38);
+    const others = racers.filter((r) => r !== h);
+    (e.rivals || []).forEach((sp, i) => {
+      const r = others[i];
+      if (r) { cinePlace(r, f + (sp.along ?? 0) / tr.length, sp.lane ?? 0, sp.speed ?? 34); r.finished = false; }
+    });
+    // let the hulls settle before the cut lands
+    const rec = cine.recording, d = cine.director;
+    cine.recording = false; cine.director = { update() {} };
+    const n = Math.round((e.settle ?? 0.35) * cine.fps);
+    for (let i = 0; i < n; i++) tick(1 / cine.fps, world.time * 1000);
+    cine.recording = rec; cine.director = d;
+    if (e.boost) hb.boost(e.boost, e.power ?? 0.9);
+    cine.reinit = true;
+  }
   else if (e.do === 'boom') {
     // a blast off to the side / ahead of the hero (distant fireworks for the frame)
     const x = hb.pos.x + hb.fwd.x * (e.ahead ?? 60) + hb.right.x * (e.side ?? 0);
@@ -1232,17 +1402,21 @@ function cineStepOnce(dt) {
   const c = cine;
   if (c.recording) {
     const t = c.frame / c.fps;
-    while (c.events.length && c.events[0].t <= t) cineEvent(c.events.shift());
+    while (c.events.length && c.events[0].t <= t + 1e-6) cineEvent(c.events.shift());
+    c.ts = cineTimeScale(t);
   }
-  tick(dt, world.time * 1000);
+  c.vdt = dt;
+  tick(dt * (c.recording ? c.ts : 1), world.time * 1000);
 }
 const cineApi = {
   // seeds Math.random (call before starting the race) — same seed → same race
   seed(n) { Math.random = mulberry32(n >>> 0); },
-  begin({ director, shots = [], events = [], w = 3840, h = 2160, fps = 60, heroIndex = null } = {}) {
+  begin({ director, shots = [], events = [], w = 3840, h = 2160, fps = 60, heroIndex = null, autoSlow = null } = {}) {
     cine = { director, fps, frame: 0, started: true, recording: false, events: events.slice().sort((a, b) => a.t - b.t),
       tel: { fps, map: level.id, frames: [], events: [] }, prevOther: new Map(), wasBoost: false, wasAir: false,
-      heroIndex };
+      heroIndex, kicks: [], slows: [], ts: 1, rs: new Map(), reinit: false, autoSlow };
+    if (race) race.laps = 999; // a trailer never finishes the race
+    explosions.heat = 0.35;
     director.setShots(shots);
     heroRacer().ghost = true; // rivals' weapons don't knock the hero out of the shot
     audio.setMuted(true);
@@ -1253,6 +1427,7 @@ const cineApi = {
   preroll(seconds) {
     const n = Math.round(seconds * cine.fps), dt = 1 / cine.fps;
     const d = cine.director; cine.director = { update() {} };
+    cine.vdt = dt;
     for (let i = 0; i < n; i++) { tick(dt, world.time * 1000); }
     cine.director = d;
   },
@@ -1266,7 +1441,7 @@ const cineApi = {
   },
   get telemetry() { return cine?.tel; },
   get canvas() { return renderer.domElement; },
-  end() { cine = null; document.body.classList.remove('cine'); setRenderSize(window.innerWidth, window.innerHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); },
+  end() { cine = null; explosions.heat = 1; document.body.classList.remove('cine'); setRenderSize(window.innerWidth, window.innerHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); },
 };
 {
   const sp = new URLSearchParams(location.search).get('seed');

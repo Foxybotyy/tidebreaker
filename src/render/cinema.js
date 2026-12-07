@@ -456,15 +456,20 @@ export function createDirector() {
     update(dt, ctx) {
       api.cut = false;
       if (isDone) return;
+      // shots are timed in video seconds (ctx.videoDt) so slow motion doesn't stretch
+      // them; smoothing still runs on simulation dt
+      const vd = ctx.videoDt ?? dt;
       if (idx < 0) startShot(0);
       else {
-        shotT += dt;
+        shotT += vd;
         if (shotT >= shots[idx].dur - 1e-6) startShot(idx + 1);
       }
       if (idx >= shots.length) { isDone = true; api.cut = false; return; }
-      T += dt;
+      T += vd;
       frame(dt, ctx);
     },
+    // re-frame from scratch (the scene was rearranged under the current shot)
+    reinit() { S.init = true; },
     get shotIndex() { return idx; },
     get shotTime() { return shotT; },
     get shot() { return shots[idx] || null; },

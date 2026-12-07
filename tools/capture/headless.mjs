@@ -1,12 +1,12 @@
 // Render a trailer segment in a headless Chrome (GPU, never throttled), driven over CDP.
-//   node tools/capture/headless.mjs <map> <seg> [w=3840] [h=2160] [every=1] [seed=7]
+//   node tools/capture/headless.mjs <map> <seg> [w=3840] [h=2160] [every=1] [seed=7] [plan=map]
 // Needs the vite dev server on 127.0.0.1:5174 and tools/capture/server.mjs on :5200.
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const [map = 'canyon', seg = map, w = '3840', h = '2160', every = '1', seed = '7'] = process.argv.slice(2);
+const [map = 'canyon', seg = map, w = '3840', h = '2160', every = '1', seed = '7', plan = ''] = process.argv.slice(2);
 const CHROME = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 const PORT = 9333;
 const profile = mkdtempSync(join(tmpdir(), 'tb-cap-'));
@@ -50,7 +50,7 @@ try {
   await send('Page.navigate', { url: `http://127.0.0.1:5174/?seed=${seed}&cap=${Date.now()}` });
   for (let i = 0; i < 120; i++) { await sleep(500); try { if (await evaluate('!!(window.__game && document.querySelector("#start"))')) break; } catch {} }
   console.log('gpu:', await evaluate(`(() => { const gl = __game.renderer.getContext(); const e = gl.getExtension('WEBGL_debug_renderer_info'); return e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'n/a'; })()`));
-  await evaluate(`import('/tools/capture/driver.js?v=${Date.now()}').then(() => { window.__capture({ map: '${map}', seg: '${seg}', w: ${+w}, h: ${+h}, every: ${+every}, seed: ${+seed}, quality: 0.94 }); return 1; })`);
+  await evaluate(`import('/tools/capture/driver.js?v=${Date.now()}').then(() => { window.__capture({ map: '${map}', plan: '${plan}' || undefined, seg: '${seg}', w: ${+w}, h: ${+h}, every: ${+every}, seed: ${+seed}, quality: 0.94 }); return 1; })`);
   const t0 = Date.now();
   let last = '';
   for (;;) {
