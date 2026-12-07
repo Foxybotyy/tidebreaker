@@ -216,7 +216,7 @@ export class Boat {
         const z = k === 0 ? -1.3 : 1.6;
         const grip = k === 0 ? gripFront : gripRear;
         const q2 = k === 0 ? S.latQuadFront : S.latQuadRear;
-        _r.set(0, -0.3, z).applyQuaternion(this.quat);
+        _r.set(0, 0.12, z).applyQuaternion(this.quat); // lateral pressure centre just above CoM: the hull leans into the turn
         _vp.crossVectors(this.angVel, _r).add(this.vel);
         const lv = _vp.dot(this.right);
         const lat = -(S.latLinear * lv + q2 * lv * Math.abs(lv)) * grip;
@@ -235,7 +235,9 @@ export class Boat {
       T.addScaledVector(this.up, -S.yawDamp * yawRate * wetEff);
       T.addScaledVector(this.angVel, -S.angDamp * wetEff);
       // bank into the turn (right side down when turning right)
-      T.addScaledVector(this.fwd, -yawRate * Math.min(speed, 30) * S.bank * wetEff);
+      // (yaw rate capped so collision spins can't roll the hull over)
+      const bankYaw = Math.max(-0.8, Math.min(0.8, yawRate));
+      T.addScaledVector(this.fwd, -bankYaw * Math.min(speed, 30) * S.bank * 2.0 * wetEff);
       // trim: bow up/down
       T.addScaledVector(this.right, trim * Math.min(1, speed / 14) * S.trimTorque * wetEff);
       // righting moment toward upright

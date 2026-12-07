@@ -69,6 +69,9 @@ const commonFS = /* glsl */ `
     return step(t.g - 0.15, t.r);
   }
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  // smoothstep that also works with edge0 > edge1 (GLSL leaves that undefined
+  // and some GPUs/drivers return 0, which silently killed reversed ramps)
+  float rs(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
 
   // hull footprint (1 inside, soft edge): rounded bow, fuller stern.
   // e = distance outside the outline in metres
@@ -128,16 +131,27 @@ const flowFS = /* glsl */ commonFS + `
       hullF(d, f, hl, hb, e);
 
       // the hull drags the water along with it
-      float dragW = smoothstep(2.5, 0.0, e) * wet;
+      float dragW = rs(1.0, 0.0, e) * wet; // only right at the hull, so foam shed off the sides can fly outward
       u = mix(u, f * sp * 0.55, clamp(dragW * 6.0 * uDt, 0.0, 1.0));
 
-      // prop jet: a fast stream thrown backwards, widening and slowing away
       float behind = -(along + hl);
+      // displaced water is thrown outward off the aft hull sides; foam shed at
+      // the chines rides it out into the two white arms of the V wake
+      {
+        float side = abs(across);
+        float wSide = smoothstep(hb * 0.35, hb * 0.95, side) * (1.0 - smoothstep(hb + 4.0, hb + 10.0, side));
+        float wAlong = rs(hl * 0.35, -hl * 0.1, along) * (1.0 - smoothstep(10.0, 24.0, behind));
+        float outV = min(7.0, sp * 0.24) * wet * smoothstep(4.0, 14.0, sp);
+        vec2 target = r * sign(across) * outV + f * sp * 0.06;
+        u = mix(u, target, clamp(wSide * wAlong * 9.0 * uDt, 0.0, 1.0));
+      }
+
+      // prop jet: a fast stream thrown backwards, widening and slowing away
       if (behind > -0.5 && behind < 24.0 && Cc.z > 0.01) {
         float w = hb * 0.6 + max(behind, 0.0) * 0.16;
         float lat = exp(-(across * across) / (w * w));
         float wgt = lat * smoothstep(-0.5, 0.8, behind) * (1.0 - smoothstep(14.0, 24.0, behind));
-        float mag = Cc.z * (2.5 + 0.45 * sp) * exp(-max(behind, 0.0) / 9.0);
+        float mag = Cc.z * (2.5 + 0.2 * sp) * exp(-max(behind, 0.0) / 9.0); // world-frame jet: slow enough that the white bed stays packed behind the transom
         vec2 target = -f * mag + r * (across / w) * 0.12 * mag;
         u = mix(u, target, clamp(wgt * 10.0 * uDt, 0.0, 1.0));
       }
@@ -234,17 +248,22 @@ const stepFS = /* glsl */ commonFS + `
                    + hullF(d + vec2(0.0, R), f, hl, hb, e2) + hullF(d - vec2(0.0, R), f, hl, hb, e2)
                    + hullF(d + vec2(R, R) * 0.707, f, hl, hb, e2) + hullF(d - vec2(R, R) * 0.707, f, hl, hb, e2)
                    + hullF(d + vec2(R, -R) * 0.707, f, hl, hb, e2) + hullF(d - vec2(R, -R) * 0.707, f, hl, hb, e2)) / 8.0;
-        float depthAt = B.z * (0.55 + 0.45 * smoothstep(1.0, -0.4, ax));
+        float depthAt = B.z * (0.55 + 0.45 * rs(1.0, -0.4, ax));
         // faster boats shove harder (dynamic pressure), idling ones just sit
         float push = 50.0 + sp * 3.0;
         v += (avg - inside) * depthAt * wet * push * uDt;
         v -= Cc.x * inside; // landing slam: one-off kick
       }
       // foam: chines/bow (edge band), transom wash, slam ring
-      float edge = smoothstep(1.6, 0.2, e) * (1.0 - inside * 0.6);
+      float edge = rs(1.6, 0.2, e) * (1.0 - inside * 0.6);
       float spF = smoothstep(4.0, 22.0, sp) * wet;
       float bowZone = smoothstep(-0.2, 0.7, ax);
       deposit += edge * spF * (0.35 + 0.65 * bowZone) * 2.2;
+      // wake-arm source: white water peeling off the aft chines, both sides
+      float armBand = smoothstep(hb - 0.5, hb + 0.1, abs(across)) * (1.0 - smoothstep(hb + 0.9, hb + 2.2, abs(across)));
+      float armAlong = rs(0.5, -0.1, ax) * (1.0 - rs(-1.15, -1.9, ax));
+      float armBoil = 0.7 + 0.6 * hash(floor(vec2(dot(world, f) * 0.5, across * 1.2)) + floor(uTime * 9.0));
+      deposit += armBand * armAlong * armBoil * spF * smoothstep(8.0, 26.0, sp) * 11.0;
       slickDep += edge * spF * 3.0 + inside * wet * smoothstep(2.0, 10.0, sp) * 1.2;
       // prop wash: a widening turbulent strip right behind the transom
       float behind = -(along + hl);
@@ -252,17 +271,17 @@ const stepFS = /* glsl */ commonFS + `
         // churned white water from the props, boiling out wider behind the boat
         // a narrow core right behind the props/jets, flaring out slowly; streaky
         // (boil cells stretched along the boat) rather than a solid white sheet
-        float w = hb * 0.62 + behind * 0.13;
-        vec2 bc = vec2(dot(world, f) * 0.35, across * 1.6);
-        float boil = 0.45 + 0.9 * hash(floor(bc) + floor(uTime * 7.0));
-        float strip = (1.0 - smoothstep(w * 0.4, w, abs(across))) * (1.0 - smoothstep(8.0, 20.0, behind));
-        deposit += strip * boil * Cc.z * smoothstep(5.0, 22.0, sp) * 10.0; // idling props don't whiten the river
+        float w = hb * 0.8 + behind * 0.14;
+        vec2 bc = vec2(dot(world, f) * 0.4, across * 1.4);
+        float boil = 0.7 + 0.6 * hash(floor(bc) + floor(uTime * 8.0));
+        float strip = (1.0 - smoothstep(w * 0.55, w, abs(across))) * (1.0 - smoothstep(10.0, 26.0, behind));
+        deposit += strip * boil * max(Cc.z, 0.5) * smoothstep(5.0, 22.0, sp) * 12.0; // idling props don't whiten the river
         // the churned lane is wider and longer-reaching than the white water
         float lane = (1.0 - smoothstep(w * 0.8, w * 1.4, abs(across))) * (1.0 - smoothstep(14.0, 22.0, behind));
         slickDep += lane * Cc.z * (0.4 + 0.6 * smoothstep(3.0, 15.0, sp)) * 8.0;
       }
-      deposit += Cc.x * 60.0 * smoothstep(hb * 3.0, 0.0, length(d));
-      slickDep += Cc.x * 20.0 * smoothstep(hb * 3.0, 0.0, length(d));
+      deposit += Cc.x * 60.0 * rs(hb * 3.0, 0.0, length(d));
+      slickDep += Cc.x * 20.0 * rs(hb * 3.0, 0.0, length(d));
     }
 
     h += v * uDt;
@@ -280,9 +299,9 @@ const stepFS = /* glsl */ commonFS + `
     foam = mix(foam, spread, 0.02);
     foam += (deposit + breaking * 1.0) * uDt;
     float nz = 0.6 * vnoise3(vec3(world * 0.85, uTime * 0.12)) + 0.4 * vnoise3(vec3(world * 2.6 + 41.0, uTime * 0.2));
-    float hole = smoothstep(0.55, 0.3, nz);
+    float hole = rs(0.55, 0.3, nz);
     float dense = smoothstep(0.4, 0.75, foam);
-    float rate = mix(0.09 * (1.0 + 2.5 * hole), 1.6, dense); // dense white breaks up within ~15 m of a fast boat
+    float rate = mix(0.09 * (1.0 + 2.5 * hole), 1.3, dense); // dense white breaks up within ~15 m of a fast boat
     foam *= exp(-rate * uDt);
     // tiny constant drain so half-float rounding never freezes old lace
     foam = max(0.0, foam - 0.006 * uDt * (1.0 - dense));

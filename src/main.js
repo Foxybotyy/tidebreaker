@@ -810,8 +810,33 @@ function showResults() {
 let camSnap = true;
 const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
 const camOff = new THREE.Vector3(), _tmpOff = new THREE.Vector3();
-let camHeading = 0;
+let camHeading = 0, camRoll = 0;
 const _v = new THREE.Vector3();
+// solid things the chase camera must not sit inside: [x, z, radius, topY] per blocker
+const _blk = [];
+function camBlockers(x, z, range) {
+  _blk.length = 0;
+  const r2 = range * range;
+  const rocks = world.rocks || [];
+  for (const c of rocks) {
+    const dx = c.x - x, dz = c.z - z;
+    if (dx * dx + dz * dz > r2) continue;
+    // pillars/piles/posts stand tall; reef rocks only block up to their crown
+    const top = c.kind === 'pillar' ? 1e3 : (c.y ?? 0) + c.r * 0.6;
+    _blk.push(c.x, c.z, c.r, top);
+  }
+  const G = level?.gates;
+  if (G?.group.visible) {
+    for (const g of G.gates) {
+      for (const s of [-1, 1]) {
+        const px = g.x + g.nx * s * (g.half + 0.5), pz = g.z + g.nz * s * (g.half + 0.5);
+        const dx = px - x, dz = pz - z;
+        if (dx * dx + dz * dz < r2) _blk.push(px, pz, 0.6, 1e3);
+      }
+    }
+  }
+  return _blk;
+}
 function updateCamera(dt, t) {
   const dc = window.__debugCam;
   if (dc) {
@@ -851,7 +876,7 @@ function updateCamera(dt, t) {
   const speed = b.speed;
   const presets = [
     // low and close: the boat fills the frame and the water rushes past
-    { back: 7 + speed * 0.05, up: 2.5, look: 8, lift: 1.0 },
+    { back: 7.5 + speed * 0.05, up: 2.8, look: 8, lift: 1.0 },
     { back: 17 + speed * 0.1, up: 6.5, look: 10, lift: 1.0 },
     { back: -0.2, up: 1.55, look: 30, lift: 0.9 },
   ];
@@ -862,10 +887,17 @@ function updateCamera(dt, t) {
     // a wall between boat and camera (tall canyon walls in a corner):
     // slide the camera in along the boom instead of popping up over the rim
     const ox = b.pos.x, oy = b.pos.y + 1.5, oz = b.pos.z;
+    // posts, piles and gate pillars near the boom also push the camera in
+    const near = camBlockers(ox, oz, P.back + 4);
     for (let s = 1; s <= 12; s++) {
       const f = s / 12;
       const x = ox + (_v.x - ox) * f, y = oy + (_v.y - oy) * f, z = oz + (_v.z - oz) * f;
-      if (world.terrain.heightAt(x, z) > y - 1.2) {
+      let hit = world.terrain.heightAt(x, z) > y - 1.2;
+      for (let i = 0; i < near.length && !hit; i += 4) {
+        const dx = x - near[i], dz = z - near[i + 1], rr = near[i + 2] + 0.8;
+        hit = dx * dx + dz * dz < rr * rr && near[i + 3] > y - 0.6;
+      }
+      if (hit) {
         const g = Math.max(0.25, (s - 1.5) / 12);
         _v.set(ox + (_v.x - ox) * g, oy + (_v.y - oy) * g, oz + (_v.z - oz) * g);
         break;
@@ -891,8 +923,15 @@ function updateCamera(dt, t) {
     camera.position.y += (Math.random() - 0.5) * shake;
     shake = Math.max(0, shake - dt * 1.8);
   }
-  camera.lookAt(camLook);
   if (camMode === 2) camera.up.copy(b.up); else camera.up.set(0, 1, 0);
+  camera.lookAt(camLook);
+  // the chase camera leans a little with the hull, so banking into a turn
+  // reads as weight (the horizon tips against the lean)
+  if (camMode !== 2) {
+    const bank = Math.asin(clamp(b.right.y, -1, 1));
+    camRoll += (bank * 0.3 - camRoll) * (1 - Math.exp(-dt * 5));
+    camera.rotateZ(camRoll);
+  } else camRoll = 0;
   const targetFov = 64 + clamp(speed / 40, 0, 1) * 10 + (b.boostTime > 0 ? 8 : 0);
   camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-dt * 4));
   camera.updateProjectionMatrix();

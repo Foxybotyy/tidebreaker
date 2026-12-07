@@ -11,7 +11,12 @@ export class GameAudio {
     this.ctx = ctx;
     this.master = ctx.createGain();
     this.master.gain.value = 0.55;
-    this.master.connect(ctx.destination);
+    // glue compressor: engine, water and explosions sit together without clipping
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.threshold.value = -18; this.comp.knee.value = 12; this.comp.ratio.value = 4;
+    this.comp.attack.value = 0.006; this.comp.release.value = 0.25;
+    this.master.connect(this.comp).connect(ctx.destination);
+    this.slapAt = 0;
 
     // engine: detuned saws through a lowpass, with a little "chop" LFO
     this.engGain = ctx.createGain(); this.engGain.gain.value = 0;
@@ -26,8 +31,17 @@ export class GameAudio {
     const lfoGain = ctx.createGain(); lfoGain.gain.value = 0.25;
     const am = ctx.createGain(); am.gain.value = 0.75;
     this.lfo.connect(lfoGain).connect(am.gain);
-    this.engFilter.connect(am).connect(this.engGain).connect(this.master);
-    [this.osc1, this.osc2, this.osc3, this.lfo].forEach((o) => o.start());
+    // soft clip for outboard grit
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) { const x = (i / 511.5) - 1; curve[i] = Math.tanh(x * 2.6); }
+    shaper.curve = curve; shaper.oversample = '2x';
+    this.engFilter.connect(am).connect(shaper).connect(this.engGain).connect(this.master);
+    // sub rumble felt more than heard
+    this.sub = ctx.createOscillator(); this.sub.type = 'sine';
+    this.subGain = ctx.createGain(); this.subGain.gain.value = 0;
+    this.sub.connect(this.subGain).connect(this.master);
+    [this.osc1, this.osc2, this.osc3, this.lfo, this.sub].forEach((o) => o.start());
 
     // water rush: filtered noise
     const noise = this.noiseBuffer(2);
@@ -36,6 +50,18 @@ export class GameAudio {
     this.waterGain = ctx.createGain(); this.waterGain.gain.value = 0;
     this.water.connect(this.waterFilter).connect(this.waterGain).connect(this.master);
     this.water.start();
+
+    // spray hiss when the hull carves, and wind that builds with speed
+    const loop = (filterType, freq, q) => {
+      const src = ctx.createBufferSource(); src.buffer = noise; src.loop = true;
+      src.playbackRate.value = 0.7 + Math.random() * 0.6;
+      const f = ctx.createBiquadFilter(); f.type = filterType; f.frequency.value = freq; f.Q.value = q;
+      const g = ctx.createGain(); g.gain.value = 0;
+      src.connect(f).connect(g).connect(this.master); src.start();
+      return { f, g };
+    };
+    this.hiss = loop('highpass', 3200, 0.5);
+    this.wind = loop('lowpass', 400, 0.7);
   }
 
   noiseBuffer(sec) {
@@ -68,6 +94,20 @@ export class GameAudio {
     const w = boat.wet > 0.05 ? Math.min(1, speed / 30) : 0;
     this.waterGain.gain.setTargetAtTime(w * 0.22, t, 0.1);
     this.waterFilter.frequency.setTargetAtTime(500 + speed * 40, t, 0.1);
+    this.sub.frequency.setTargetAtTime(f * 0.25, t, 0.08);
+    this.subGain.gain.setTargetAtTime(active ? 0.04 + 0.06 * thr : 0.0, t, 0.15);
+    const yaw = Math.abs(boat.angVel?.y || 0);
+    const carve = boat.wet > 0.3 ? Math.min(1, yaw * speed / 14) : 0;
+    this.hiss.g.gain.setTargetAtTime(carve * 0.16, t, 0.08);
+    this.hiss.f.frequency.setTargetAtTime(2400 + carve * 2500, t, 0.1);
+    const ws = Math.min(1, speed / 45);
+    this.wind.g.gain.setTargetAtTime(ws * ws * 0.12 + (boat.airTime > 0 ? 0.05 : 0), t, 0.2);
+    this.wind.f.frequency.setTargetAtTime(250 + ws * 900, t, 0.2);
+    // hull slapping across the chop: random thumps, faster and harder at speed
+    if (active && boat.wet > 0.4 && speed > 8 && t > this.slapAt) {
+      this.noiseBurst(0.09 + Math.random() * 0.08, 180 + Math.random() * 260, (0.05 + 0.12 * Math.min(1, speed / 40)) * (0.6 + Math.random() * 0.6));
+      this.slapAt = t + (0.5 - 0.35 * Math.min(1, speed / 40)) * (0.5 + Math.random());
+    }
   }
 
   beep(freq = 660, dur = 0.15, type = 'square', vol = 0.15) {
@@ -84,13 +124,14 @@ export class GameAudio {
   noiseBurst(dur, freq, vol, type = 'lowpass') {
     if (!this.ctx) return;
     const ctx = this.ctx, t = ctx.currentTime;
-    const src = ctx.createBufferSource(); src.buffer = this.noiseBuffer(dur);
+    if (!this.burstBuf) this.burstBuf = this.noiseBuffer(1.5);
+    const src = ctx.createBufferSource(); src.buffer = this.burstBuf;
     const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq;
     const g = ctx.createGain();
     g.gain.setValueAtTime(vol, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
     src.connect(f).connect(g).connect(this.master);
-    src.start(t);
+    src.start(t, Math.random() * Math.max(0, 1.5 - dur), dur + 0.05);
   }
 
   sfx(name, vol = 1) {

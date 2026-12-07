@@ -428,11 +428,11 @@ export function createWater(world, heightTex, sunDir, skyTop, skyHorizon, opts =
       float lace = texture2D(uFoamTex, vec2(fc * 0.42, fa * 0.42 / stretch)).r * 0.25
                  + texture2D(uFoamTex, vec2(fc * 0.11 + 0.37, fa * 0.11 / stretch)).g * 0.3
                  + r1.a * 0.3 + r2.a * 0.45 + r3.a * 0.35;
-      float thr = 1.3 - foamAmt * 0.85; // thin streaky lace, mostly turquoise gaps
+      float thr = 1.12 - foamAmt * 0.6; // fresh wake reads white with lacy holes; old foam thins to streaks
       float wakeFoam = smoothstep(thr, thr + 0.28, lace) * smoothstep(0.02, 0.15, foamAmt);
-      float dense = smoothstep(0.9, 1.55, foamAmt); // only the freshest boil is solid white
+      float dense = smoothstep(0.95, 1.5, foamAmt); // only the freshest boil is solid white
       // even the freshest white water is streaky: boils and bubble lanes with aerated turquoise between
-      wakeFoam = max(wakeFoam, dense * smoothstep(0.35, 0.8, lace + (foamAmt - 1.2) * 0.35));
+      wakeFoam = max(wakeFoam, dense * smoothstep(0.5, 0.85, lace + (foamAmt - 1.2) * 0.3));
       float foam = clamp(shore + crest * 0.85 + fall, 0.0, 1.0);
       foam = max(foam, wakeFoam * 0.95);
       float wakeSoft = wakeFoam * smoothstep(0.0, 0.25, foamAmt); // soft edges where it thins
