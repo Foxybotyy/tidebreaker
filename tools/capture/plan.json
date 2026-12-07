@@ -1,0 +1,11 @@
+{
+  "fps": 60,
+  "output": "out/Tidebreaker_Cinematic_4K.mp4",
+  "segments": [
+    { "name": "canyon2", "audio": "out/canyon2/audio.wav" },
+    { "name": "lagoon", "audio": "out/lagoon/audio.wav" }
+  ],
+  "crossfade": 1.2,
+  "fadeIn": 0.8,
+  "fadeOut": 1.5
+}

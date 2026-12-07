@@ -26,7 +26,7 @@ function flameMaterial(core) {
       uTime: { value: 0 }, uThr: { value: 0 }, uBoost: { value: 0 }, uSeed: { value: Math.random() * 10 },
     },
     vertexShader: /* glsl */ `
-      varying vec2 vUv; varying vec3 vN; varying vec3 vV;
+      varying vec2 vUv; varying vec3 vN; varying vec3 vV; varying float vAx;
       void main() {
         vUv = uv;
         // view space, with the real normal matrix: the cones are scaled very
@@ -34,10 +34,12 @@ function flameMaterial(core) {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         vN = normalize(normalMatrix * normal);
         vV = normalize(-mv.xyz);
+        // how much we look down the jet's axis (from behind the boat)
+        vAx = abs(dot(normalize((modelViewMatrix * vec4(0.0, 0.0, 1.0, 0.0)).xyz), vV));
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: /* glsl */ `
-      varying vec2 vUv; varying vec3 vN; varying vec3 vV;
+      varying vec2 vUv; varying vec3 vN; varying vec3 vV; varying float vAx;
       uniform float uTime, uThr, uBoost, uSeed;
       ${NOISE}
       void main() {
@@ -46,6 +48,8 @@ function flameMaterial(core) {
         // fake volume: brightest where the cone faces the viewer, fading at the silhouette
         float facing = clamp(abs(dot(normalize(vN + 1e-5), normalize(vV + 1e-5))), 0.0, 1.0);
         float body = pow(max(facing, 1e-4), ${core ? '2.2' : '3.0'});
+        // seen end-on the cone walls are all silhouette: light the jet by looking down its throat
+        body = max(body, pow(vAx, 3.0) * ${core ? '0.75' : '0.4'} * (1.0 - t));
         // turbulence scrolling back along the plume
         vec3 q = vec3(cos(ang) * 1.3, sin(ang) * 1.3, t * ${core ? '5.0' : '3.2'} - uTime * ${core ? '22.0' : '14.0'}) + uSeed;
         float n = en(q * 1.7) * 0.6 + en(q * 4.1 + 7.0) * 0.4;
@@ -56,20 +60,25 @@ function flameMaterial(core) {
         ${core ? `
         // Mach diamonds: bright bands in the core under boost
         // shock diamonds sit inside the jet: shaped by the body, fading downstream
-        float dia = pow(clamp(0.5 + 0.5 * cos(t * 21.0 - 1.2), 0.0, 1.0), 4.0) * (1.0 - smoothstep(0.1, 0.7, t))
-                  * pow(max(facing, 1e-4), 4.0) * uBoost * 0.55;
-        vec3 cruiseC = mix(vec3(0.9, 1.35, 3.0), vec3(0.2, 0.45, 1.5), t);          // blue-white
-        vec3 boostC = mix(vec3(3.0, 2.4, 1.6), vec3(2.2, 0.8, 0.18), smoothstep(0.08, 0.6, t));
-        vec3 col = mix(cruiseC * 0.4, boostC, uBoost) * (I * (1.0 - 0.55 * t) * (1.0 + 0.7 * uBoost) + dia);
+        float dia = pow(clamp(0.5 + 0.5 * cos(t * 26.0 - 1.4), 0.0, 1.0), 7.0) * (1.0 - smoothstep(0.05, 0.62, t))
+                  * pow(max(facing, 1e-4), 3.0) * (0.35 + 0.65 * uBoost) * 1.1;
+        // cruise: a tight blue jet with a white-hot root and violet edges
+        vec3 cruiseC = mix(vec3(1.7, 2.1, 3.4), mix(vec3(0.35, 0.55, 2.2), vec3(0.6, 0.25, 1.4), smoothstep(0.4, 0.9, t)), smoothstep(0.0, 0.35, t));
+        // afterburner: white-yellow root, saturated yellow-orange body, red tips
+        vec3 boostC = mix(vec3(2.6, 2.2, 1.7), mix(vec3(2.4, 1.15, 0.28), vec3(1.6, 0.35, 0.08), smoothstep(0.45, 0.9, t)), smoothstep(0.03, 0.4, t));
+        vec3 diaC = mix(vec3(0.9, 1.3, 2.6), vec3(2.8, 2.3, 1.6), uBoost);
+        vec3 col = mix(cruiseC * 0.85, boostC, uBoost) * I * (1.0 - 0.45 * t) + diaC * dia;
         float a = I + dia;
         ` : `
-        vec3 col = mix(vec3(1.9, 0.75, 0.16), vec3(0.55, 0.09, 0.02), smoothstep(0.0, 0.9, t + 0.25 * n));
-        col = mix(col * vec3(0.55, 0.7, 1.4), col, 0.35 + 0.65 * uBoost);         // bluer at cruise
-        col *= I * (0.1 + 0.9 * uBoost); // at cruise the outer plume is only a faint shimmer
+        // outer plume: torn, turbulent licks of orange fire around the core
+        float tear = smoothstep(0.32, 0.62, n + 0.25 - t * 0.35);
+        vec3 col = mix(vec3(1.9, 0.72, 0.15), vec3(0.6, 0.1, 0.03), smoothstep(0.0, 0.85, t + 0.3 * n));
+        col = mix(col * vec3(0.5, 0.45, 1.6), col, 0.25 + 0.75 * uBoost);          // violet-blue at cruise
+        col *= I * tear * (0.28 + 0.72 * uBoost);
         float a = I;
         `}
         float k = clamp(uThr * 0.85 + uBoost, 0.0, 1.6);
-        col = clamp(col * k, 0.0, 8.0);
+        col = clamp(col * k, 0.0, 5.0);
         if (col.r != col.r || col.g != col.g || col.b != col.b) col = vec3(0.0); // never let a NaN reach bloom
         gl_FragColor = vec4(col, 1.0);
       }`,
@@ -155,15 +164,16 @@ export class BoatExhaust {
       if (!on) continue;
       const r = it.r, b = this.boost, th = this.thr;
       const flick = 0.92 + 0.16 * Math.random();
-      const coreLen = r * (1.6 + 2.2 * th + 9.0 * b) * flick;
-      const plumeLen = r * (1.2 + 2.5 * th + 16.0 * b) * flick;
-      it.core.scale.set(r * 0.5, r * 0.5, coreLen);
-      it.plume.scale.set(r * (0.7 + 0.25 * b), r * (0.7 + 0.25 * b), plumeLen);
+      const coreLen = r * (2.2 + 3.6 * th + 9.0 * b) * flick;
+      const plumeLen = r * (1.8 + 3.8 * th + 15.0 * b) * flick;
+      it.core.scale.set(r * 0.42, r * 0.42, coreLen);
+      it.plume.scale.set(r * (0.68 + 0.2 * b), r * (0.68 + 0.2 * b), plumeLen);
       for (const m of [it.core.material, it.plume.material]) {
         m.uniforms.uTime.value = time; m.uniforms.uThr.value = th; m.uniforms.uBoost.value = b;
       }
       it.glow.scale.setScalar(r * (1.3 + 0.8 * th + 2.2 * b));
-      it.glow.material.opacity = 0.12 + 0.25 * th + 0.55 * b;
+      it.glow.material.opacity = 0.1 + 0.18 * th + 0.4 * b;
+      it.glow.material.color.setRGB(1.6 + 0.8 * b, 1.3 + 0.1 * b, 1.6 - 0.8 * b); // blue-white at cruise, orange under boost
     }
   }
 }

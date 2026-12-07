@@ -233,3 +233,7 @@ button:focus-visible { outline: 2px solid var(--cyan-hi); outline-offset: 2px; }
   #minimap { width: 9rem; height: 9rem; }
 }
 @media (prefers-reduced-motion: reduce) { .panel, .panel::after, button.big::after, .loadbar::after, .loadbox .logo { animation: none; } }
+
+/* cinema capture: only the 3D view, no HUD or menus */
+body.cine > *:not(#game) { display: none !important; }
+body.cine #game { width: 100vw !important; height: auto !important; aspect-ratio: 16 / 9; }

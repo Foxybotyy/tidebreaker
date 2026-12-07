@@ -119,6 +119,13 @@ gtao.enabled = false;
     hidden = [];
     const w = level?.water?.mesh;
     if (w && w.visible) { w.visible = false; hidden.push(w); }
+    // see-through effects (jet flames, glows, smoke, spray) must not occlude:
+    // drawn solid into the AO pre-pass they leave dark blocks around them
+    scene.traverse((o) => {
+      if (!o.visible) return;
+      const m = o.material;
+      if (o.isSprite || (m && !Array.isArray(m) && m.transparent && !m.depthWrite)) { o.visible = false; hidden.push(o); }
+    });
   };
   gtao.restoreVisibility = () => {
     baseShow();
@@ -568,6 +575,12 @@ function onEvent(type, r, data) {
       break;
     case 'explode':
       explosions.spawn(data.x, data.y, data.z, data.scale || 1);
+      if (cine?.recording) {
+        // for the offline sound track: distance from the lens and stereo position
+        const d = Math.hypot(data.x - camera.position.x, (data.y || 0) - camera.position.y, data.z - camera.position.z);
+        _cv.set(data.x, data.y || 0, data.z);
+        cine.tel.events.push({ t: cine.frame / cine.fps, type: 'explode', d: +d.toFixed(1), pan: +screenPan(_cv).toFixed(3), scale: data.scale || 1 });
+      }
       audio.sfx('explode', distAtten(data.x, data.z));
       {
         const dd = Math.hypot(data.x - camera.position.x, data.z - camera.position.z);
@@ -951,6 +964,11 @@ function frame(now) {
   let dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (!level) return;
+  if (cine) { if (!cine.started) render(); return; } // the capture driver steps the game itself
+  tick(dt, now);
+}
+
+function tick(dt, now) {
   const ctl = input.read(dt);
   if (ctl.pause) togglePause(state !== 'paused');
   if (ctl.mute) audio.setMuted(!audio.muted);
@@ -1084,7 +1102,7 @@ function frame(now) {
   level.cliffKit?.update(camera.position);
   level.dust?.update(dt, camera.position, world.time);
   shimmer.uniforms.uTime.value = world.time;
-  updateCamera(dt, now / 1000);
+  if (cine?.started) cineCamera(dt); else updateCamera(dt, now / 1000);
   const focus = player ? player.boat.pos : camera.position;
   _sunFocus.copy(focus);
   if (snapSun) {
@@ -1098,7 +1116,8 @@ function frame(now) {
   sun.position.copy(_sunFocus).addScaledVector(sunDir, 250);
   sun.target.position.copy(_sunFocus);
 
-  if (player && racing) {
+  if (cine?.started) cineRecord(dt);
+  if (player && racing && !cine) {
     audio.update(player.boat, state !== 'countdown');
     hudTimer -= dt;
     if (hudTimer <= 0) {
@@ -1118,6 +1137,142 @@ function frame(now) {
   render();
 }
 
+// ---------------------------------------------------------------------------
+// cinema capture: frame-locked stepping for offline trailer renders.
+// ?seed=N seeds Math.random from page load so a low-res preview and the 4K
+// render play out identically; the director (render/cinema.js) flies the camera.
+// ---------------------------------------------------------------------------
+let cine = null;
+function mulberry32(a) {
+  return function () { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+function setRenderSize(w, h) {
+  renderer.setPixelRatio(1);
+  renderer.setSize(w, h, false);
+  composer.setPixelRatio?.(1);
+  composer.setSize(w, h);
+  bloom.resolution.set(w / 2, h / 2);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  reflection.resize();
+  level?.dust?.setViewport?.(h, camera.fov);
+}
+function heroRacer() { return (cine?.heroIndex != null && racers[cine.heroIndex]) || player; }
+function cineCamera(dt) {
+  const boats = racers.map((r) => r.boat);
+  cine.director.update(dt, { camera, world: { terrain: world.terrain, waves: world.waves, track: world.track, time: world.time }, boats, heroIndex: racers.indexOf(heroRacer()) });
+  // never let the lens pass through another boat (pack racing, ramps)
+  const hb = heroRacer().boat, p = camera.position;
+  for (const b of boats) {
+    if (b === hb) continue;
+    const dx = p.x - b.pos.x, dy = p.y - b.pos.y, dz = p.z - b.pos.z;
+    const d = Math.hypot(dx, dy, dz), R = 4.2;
+    if (d < R && d > 1e-3) { const k = R / d; p.set(b.pos.x + dx * k, b.pos.y + Math.max(dy * k, 0.8), b.pos.z + dz * k); }
+  }
+  // ...or an item box
+  for (const bx of items.boxes) {
+    if (!bx.mesh?.visible) continue;
+    const q = bx.mesh.getWorldPosition(_cv);
+    const dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z;
+    const d = Math.hypot(dx, dy, dz), R = 4.6;
+    if (d < R && d > 1e-3) { const k = R / d; p.set(q.x + dx * k, q.y + dy * k, q.z + dz * k); }
+  }
+}
+const _cv = new THREE.Vector3();
+function screenPan(p) { _cv.copy(p).project(camera); return clamp(_cv.x, -1, 1); }
+function cineRecord(dt) {
+  const c = cine, h = heroRacer().boat;
+  if (!c.recording) { c.prevCamDist = null; return; }
+  const camDist = h.pos.distanceTo(camera.position);
+  const relV = c.prevCamDist == null ? 0 : (c.prevCamDist - camDist) / dt;
+  c.prevCamDist = camDist;
+  const others = [];
+  for (const r of racers) {
+    if (r.boat === h) continue;
+    const d = r.boat.pos.distanceTo(camera.position);
+    const pd = c.prevOther.get(r) ?? d; c.prevOther.set(r, d);
+    if (d < 400) others.push({ d: +d.toFixed(2), spd: +r.boat.speed.toFixed(2), pan: +screenPan(r.boat.pos).toFixed(3), relV: +((pd - d) / dt).toFixed(2) });
+  }
+  others.sort((a, b) => a.d - b.d);
+  c.tel.frames.push({
+    t: +(c.frame / c.fps).toFixed(4), spd: +h.speed.toFixed(2), thr: +Math.max(0, h.controls.throttle).toFixed(2), boost: h.boostTime > 0 ? 1 : 0,
+    yaw: +h.angVel.y.toFixed(3), air: h.airTime > 0 ? 1 : 0, wet: +h.wet.toFixed(2), camDist: +camDist.toFixed(2), camRelV: +clamp(relV, -120, 120).toFixed(2),
+    pan: +screenPan(h.pos).toFixed(3), others: others.slice(0, 7),
+  });
+  // hero boost ignition / landing slam
+  if (h.boostTime > 0 && !c.wasBoost) c.tel.events.push({ t: c.frame / c.fps, type: 'boost' });
+  if (c.wasAir && h.airTime === 0) c.tel.events.push({ t: c.frame / c.fps, type: 'land', v: +Math.abs(h.vel.y).toFixed(2) });
+  c.wasBoost = h.boostTime > 0; c.wasAir = h.airTime > 0;
+}
+function cineEvent(e) {
+  const h = heroRacer();
+  const hb = h.boat;
+  if (e.do === 'boost') hb.boost(e.time ?? 2.5, e.power ?? 0.9);
+  else if (e.do === 'torpedo') { h.item = 'torpedo'; items.use(h, ranked); }
+  else if (e.do === 'mine') { h.item = 'mine'; items.use(h, ranked); }
+  else if (e.do === 'boom') {
+    // a blast off to the side / ahead of the hero (distant fireworks for the frame)
+    const x = hb.pos.x + hb.fwd.x * (e.ahead ?? 60) + hb.right.x * (e.side ?? 0);
+    const z = hb.pos.z + hb.fwd.z * (e.ahead ?? 60) + hb.right.z * (e.side ?? 0);
+    onEvent('explode', null, { x, y: world.waves.heightAt(x, z, world.time), z, scale: e.scale ?? 1.2 });
+  } else if (e.do === 'hitRival') {
+    // blow up the nearest rival ahead of the hero (within range), else the nearest one
+    let best = null, bd = 1e9;
+    for (const r of racers) {
+      if (r === h || r.boat.recoverTime > 0) continue;
+      const dx = r.boat.pos.x - hb.pos.x, dz = r.boat.pos.z - hb.pos.z;
+      const d = Math.hypot(dx, dz), ahead = dx * hb.fwd.x + dz * hb.fwd.z;
+      const score = (ahead > 0 ? 0 : 400) + Math.abs(d - (e.dist ?? 45));
+      if (d > (e.min ?? 35) && d < (e.max ?? 220) && score < bd) { bd = score; best = r; }
+    }
+    if (best) { best.boat.shieldTime = 0; items.hit(best, null, 'mine'); onEvent('explode', null, { x: best.boat.pos.x, y: best.boat.pos.y, z: best.boat.pos.z }); }
+  }
+}
+function cineStepOnce(dt) {
+  const c = cine;
+  if (c.recording) {
+    const t = c.frame / c.fps;
+    while (c.events.length && c.events[0].t <= t) cineEvent(c.events.shift());
+  }
+  tick(dt, world.time * 1000);
+}
+const cineApi = {
+  // seeds Math.random (call before starting the race) — same seed → same race
+  seed(n) { Math.random = mulberry32(n >>> 0); },
+  begin({ director, shots = [], events = [], w = 3840, h = 2160, fps = 60, heroIndex = null } = {}) {
+    cine = { director, fps, frame: 0, started: true, recording: false, events: events.slice().sort((a, b) => a.t - b.t),
+      tel: { fps, map: level.id, frames: [], events: [] }, prevOther: new Map(), wasBoost: false, wasAir: false,
+      heroIndex };
+    director.setShots(shots);
+    heroRacer().ghost = true; // rivals' weapons don't knock the hero out of the shot
+    audio.setMuted(true);
+    document.body.classList.add('cine');
+    setRenderSize(w, h);
+  },
+  // advance without capturing (race warm-up): the director is not advanced
+  preroll(seconds) {
+    const n = Math.round(seconds * cine.fps), dt = 1 / cine.fps;
+    const d = cine.director; cine.director = { update() {} };
+    for (let i = 0; i < n; i++) { tick(dt, world.time * 1000); }
+    cine.director = d;
+  },
+  startRecording() { cine.recording = true; cine.frame = 0; },
+  // one video frame: step, render; returns the canvas for capture
+  step() {
+    const dt = 1 / cine.fps;
+    cineStepOnce(dt);
+    cine.frame++;
+    return { frame: cine.frame - 1, shot: cine.director.shotIndex, done: cine.director.done };
+  },
+  get telemetry() { return cine?.tel; },
+  get canvas() { return renderer.domElement; },
+  end() { cine = null; document.body.classList.remove('cine'); setRenderSize(window.innerWidth, window.innerHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); },
+};
+{
+  const sp = new URLSearchParams(location.search).get('seed');
+  if (sp) cineApi.seed(+sp);
+}
+
 $('loadtext').textContent = 'Fuelling the boats…';
 setTerrainAnisotropy(renderer.capabilities.getMaxAnisotropy());
 await Promise.all([preloadBoatModels(), preloadTerrainTextures(), preloadBoulders(), preloadHdris(), preloadVegetation(renderer), preloadCliffKit(), preloadResort()]);
@@ -1127,6 +1282,8 @@ requestAnimationFrame(frame);
 
 // debug handle
 window.__game = {
+  cine: cineApi,
+  get level() { return level; },
   autopilot(skill = 1, useShortcut = false) { player.ai = new AIDriver(player.boat, world, { skill, useShortcut });player.ai.latAccel = BOAT_CLASSES[player.boat.classId].aiLatAccel; },
   useItem() { items.use(player, ranked); },
   async load(id) { settings.map = id; await loadLevel(id); buildRacers(); },

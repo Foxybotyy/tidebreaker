@@ -108,6 +108,7 @@ export class ItemSystem {
       if (!done) {
         for (const r of racers) {
           if (r === t.owner && t.life > t.maxLife - 0.5) continue;
+          if (r.ghost) continue; // cinema capture: the hero passes through weapons
           const bp = r.boat.pos;
           if ((bp.x - t.x) ** 2 + (bp.z - t.z) ** 2 < 3.6 * 3.6 && Math.abs(bp.y - h) < 3) {
             this.hit(r, t.owner, 'torpedo');
@@ -134,6 +135,7 @@ export class ItemSystem {
       let done = m.life <= 0;
       if (!done && m.arm <= 0) {
         for (const r of racers) {
+          if (r.ghost) continue;
           const bp = r.boat.pos;
           if ((bp.x - m.x) ** 2 + (bp.z - m.z) ** 2 < 3.2 * 3.2 && Math.abs(bp.y - h) < 2.5) {
             this.hit(r, m.owner, 'mine');
